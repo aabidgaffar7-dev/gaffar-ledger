@@ -70,16 +70,21 @@ export const RUNNERS = runnersScan();
 // Before the open, dayVolume and dayHighPrice still hold yesterday's numbers, so pre-market volume and the
 // pre-market high come from the last six hourly bars (4:00 AM ET onward at 8:20 CT).
 const PM_VOL = 'volume(candleCount=6, candlePeriod="1h", session="all")';
-export function premarketScan(minPrice = 0.5) {
+// The 15-minute low across all sessions (confirmed with preview_scan Nov 29: the minimum of the last three 5-minute candles).
+export const LOW15 = 'low(candleCount=3, candlePeriod="5m", session="all")';
+// v14: hours = hourly candles since 4:00 AM ET (pmHours); 6 keeps the 8:20 list exactly as before.
+export function premarketScan(minPrice = 0.5, hours = 6) {
+  const h = Math.min(Math.max(Math.round(hours), 1), 12), vol = h === 6 ? PM_VOL : `volume(candleCount=${h}, candlePeriod="1h", session="all")`;
   return {
     filters: [
       { filter_type: "FILTER_TYPE_INSTRUMENT_TYPE", predicate: "=", values: ["STOCK"] },
       { filter_type: "FILTER_TYPE_LAST", predicate: "BETWEEN", values: [String(minPrice), "50"] },
       { filter_type: "FILTER_TYPE_PERCENT_CHANGE_FROM_CLOSE", predicate: ">=", values: ["0.08"], interval: "1d", plot: "Close" },
-      { expression: PM_VOL, predicate: ">=", values: ["100000"], display_title: "PM volume" },
+      { expression: vol, predicate: ">=", values: ["100000"], display_title: "PM volume" },
     ],
     columns: [
-      { display_name: "PM high", expression: 'high(candleCount=6, candlePeriod="1h", session="all")' },
+      { display_name: "PM high", expression: `high(candleCount=${h}, candlePeriod="1h", session="all")` },
+      { display_name: "Low 15m", expression: LOW15 },
       { display_name: "Avg day volume", expression: AVGV },
       { display_name: "Float", expression: "fundamental.sharesFloat" },
       { display_name: "Spread $", expression: "quote.spread" },
@@ -98,12 +103,12 @@ export function watchScan(symbols: string[]) {
   };
 }
 
-export type Row = { t: string; name: string; p: number | null; chg: number | null; rv: number | null; vwap: number | null; hi: number | null; lo: number | null; spr: number | null; atr: number | null; pl: number | null; float?: number | null; status?: string | null; haltEnd?: number | null; vol?: number | null; pmHi?: number | null; pmVol?: number | null; avgVol?: number | null; vol15?: number | null };
+export type Row = { t: string; name: string; p: number | null; chg: number | null; rv: number | null; vwap: number | null; hi: number | null; lo: number | null; spr: number | null; atr: number | null; pl: number | null; float?: number | null; status?: string | null; haltEnd?: number | null; vol?: number | null; pmHi?: number | null; pmVol?: number | null; avgVol?: number | null; vol15?: number | null; low15?: number | null; bid?: number | null; ahChg?: number | null; ahVol?: number | null };
 export function num(v: unknown): number | null { if (v === null || v === undefined || v === "") return null; const n = parseFloat(String(v)); return isFinite(n) ? n : null; }
 export function toRow(r: any): Row {
   const c = (r && r.columns) || {};
   return { t: String(r?.ticker || c.Symbol || "").toUpperCase(), name: c.Name || "", p: num(c.Last), chg: num(c["% Change"]), rv: num(c["Rel vol (10d)"]), vwap: num(c.VWAP), hi: num(c.High), lo: num(c.Low), spr: num(c["Spread $"]), atr: num(c["ATR (14, 5m)"]), pl: num(c["Prev low"]),
-    float: num(c.Float), status: c.Status ? String(c.Status) : null, haltEnd: num(c["Halt end"]), vol: num(c.Volume ?? c["Day volume"]), pmHi: num(c["PM high"] ?? c["Pre-market high"]), pmVol: num(c["PM volume"]), avgVol: num(c["Avg day volume"]), vol15: num(c["Vol 15m"]) };
+    float: num(c.Float), status: c.Status ? String(c.Status) : null, haltEnd: num(c["Halt end"]), vol: num(c.Volume ?? c["Day volume"]), pmHi: num(c["PM high"] ?? c["Pre-market high"]), pmVol: num(c["PM volume"]), avgVol: num(c["Avg day volume"]), vol15: num(c["Vol 15m"]), low15: num(c["Low 15m"]), bid: num(c["Bid Price"] ?? c.Bid), ahChg: num(c["AH chg"]), ahVol: num(c["AH volume"]) };
 }
 export function toRows(res: any): Row[] {
   const d = res?.data?.result || res?.result || res?.data || res || {};
@@ -124,7 +129,7 @@ export type Ping = { t: string; kind: string; title: string; body: string; prior
 // capped at his cash (half of it for low-float runners, because a halt can gap the price straight past a stop).
 // On a tight stop the best setups use all of his cash; the stop still caps the loss.
 export type Grade = "A" | "B" | "R";
-export type Mode = "std" | "runner" | "etf";
+export type Mode = "std" | "runner" | "etf" | "xh";
 export type Risk = { riskPct: number; riskPctA: number; runnerRiskPct: number; maxPosPct: number; runnerMaxPosPct: number; minRisk: number };
 export const DEFAULT_RISK: Risk = { riskPct: 0.05, riskPctA: 0.10, runnerRiskPct: 0.05, maxPosPct: 1, runnerMaxPosPct: 0.5, minRisk: 2 };
 export function sizing(grade: Grade, cash: number, r: Risk = DEFAULT_RISK) {
@@ -133,7 +138,7 @@ export function sizing(grade: Grade, cash: number, r: Risk = DEFAULT_RISK) {
 }
 
 // ---------- buy setups (same math as the Live tab) ----------
-export type Setup = Row & { kind: string; mode: Mode; grade: Grade; entry: number; stop: number; target: number; shares: number; dollars: number; riskUsd: number; capped: boolean; score: number; why: string; catalyst?: string | null; catalystSrc?: string | null; catalystAge?: number | null; dilution?: string | null; deal?: string | null; newsChecked?: boolean };
+export type Setup = Row & { tied?: Tied | null; kind: string; mode: Mode; grade: Grade; entry: number; stop: number; target: number; shares: number; dollars: number; riskUsd: number; capped: boolean; score: number; why: string; catalyst?: string | null; catalystSrc?: string | null; catalystAge?: number | null; dilution?: string | null; deal?: string | null; newsChecked?: boolean };
 export function resize<T extends Setup>(s: T, risk: number, cap: number): T {
   const rps = s.entry - s.stop;
   let sh = risk / rps, dol = sh * s.entry, capped = false;
@@ -229,7 +234,7 @@ export function gradeOf(s: Setup): Grade {
 export function rankScore(s: Setup) { return s.score + (s.grade === "A" ? 3 : 0) + (s.catalyst ? 1.5 : 0) - (s.dilution ? 3 : 0); }
 function ago(min: number | null | undefined) { if (min === null || min === undefined) return ""; return min < 60 ? `${Math.max(1, Math.round(min))}m ago` : min < 48 * 60 ? `${Math.round(min / 60)}h ago` : `${Math.round(min / 1440)}d ago`; }
 export function setupPing(x: Setup, paper: boolean, bp: number): Ping {
-  const allIn = x.dollars >= bp * 0.95 && !paper;
+  const allIn = x.dollars >= bp * 0.95 && !paper && !x.tied;
   const sizeTxt = `Buy about ${shares(x.shares)} shares (${money(x.dollars, 0)}${allIn ? ", all your cash" : ""})`;
   const usd = (v: number) => money(v, Math.abs(v) < 10 ? 2 : 0);
   const lose = `if the stop hits you lose about ${usd(x.riskUsd)}`;
@@ -240,7 +245,7 @@ export function setupPing(x: Setup, paper: boolean, bp: number): Ping {
   const news = x.catalyst ? ` News: ${x.catalyst}${x.catalystSrc ? ` (${x.catalystSrc}${x.catalystAge !== null && x.catalystAge !== undefined ? ", " + ago(x.catalystAge) : ""})` : ""}.` : x.newsChecked ? " No fresh news found: this is momentum only." : "";
   const warn = x.dilution ? ` Warning: recent share-offering news (${x.dilution}); offerings often cap or sink these moves.` : "";
   const halts = x.mode === "runner" ? " Runners can halt, and a halt can open past your stop." : "";
-  const tail = paper ? ` Paper trade only: your buying power is ${money(bp)}.` : x.kind === "breakout" ? " I'll ping again the moment it breaks out." : "";
+  const tail = (paper ? ` Paper trade only: your buying power is ${money(bp)}.` : x.kind === "breakout" ? " I'll ping again the moment it breaks out." : "") + (!paper && x.tied ? " " + cashLine(x.tied) : "");
   return { t: x.t, kind: x.kind, priority: paper ? 2 : x.grade === "A" ? 5 : 4, tags: [x.mode === "runner" ? "rocket" : "chart_with_upwards_trend"], price: x.p, entry: x.entry, stop: x.stop, target: x.target, title,
     body: `${sizeTxt}. Stop ${money(x.stop)}${x.mode === "runner" ? "" : `, target ${money(x.target)}`}: ${lose}, ${gain}. ${x.why}${news}${warn}${halts}${tail}`,
     extra: { rv: x.rv, chg: x.chg, dollars: Math.round(x.dollars * 100) / 100, paper, mode: x.mode, grade: x.grade } };
@@ -258,11 +263,11 @@ export function premarketPick(rows: Row[], n = 3, minDollarVol = 500000): Watch[
       + Math.min(Math.max(Math.log10((x.pmDv || 1) / 1e5), 0), 3) }))
     .sort((a, b) => b.score - a.score).slice(0, n);
 }
-// Early heads-up (7:00-8:15 AM CT) on big pre-market runners: NRSN made its whole +330% move at 7:00 AM on Nov 25.
+// Early heads-up (6:00-8:15 AM CT since v14) on big pre-market runners: NRSN made its whole +330% move at 7:00 AM on Nov 25.
 export function pmAlertPick(rows: Row[], minChg = 0.3, minDollarVol = 2_000_000): Watch[] {
   return premarketPick(rows, 50, minDollarVol).filter((x) => (x.chg || 0) >= minChg);
 }
-export function pmAlertPing(x: Watch): Ping {
+export function pmAlertPing(x: Watch, plan: XhPlan | null = null, planTxt = ""): Ping {
   const bits: string[] = [];
   if (x.pmVol) bits.push(`${compact(x.pmVol)} shares${x.pmDv ? ` (${usdCompact(x.pmDv)})` : ""} traded since 4 AM ET`);
   if (x.float) bits.push(`${compact(x.float)}-share float`);
@@ -270,8 +275,8 @@ export function pmAlertPing(x: Watch): Ping {
   const warn = x.dilution ? ` Share-offering news: ${x.dilution}.` : "";
   const lvl = x.pmHi && x.p && x.pmHi > x.p ? ` Key level: the pre-market high ${money(x.pmHi)}.` : "";
   return { t: x.t, kind: "pm_runner", priority: 4, tags: ["sunrise", "rocket"], price: x.p, title: `PRE-MARKET RUNNER: ${x.t} +${((x.chg || 0) * 100).toFixed(0)}% at ${money(x.p)}`,
-    body: `${bits.join(", ")}.${news}${warn}${lvl} Pre-market is thin and fast: if you trade it before 8:30, use a limit order, keep it to half your cash at most, and know a fade can take 30% in minutes. Otherwise watch the open: I'll ping a setup after 8:35 if it holds.`,
-    extra: { chg: x.chg } };
+    body: `${bits.join(", ")}.${news}${warn}${lvl} ${planTxt ? `${planTxt} Pre-market is thin and fast: a fade can take 30% in minutes.` : "Pre-market is thin and fast: if you trade it before 8:30, use a limit order, keep it to half your cash at most, and know a fade can take 30% in minutes."} Otherwise watch the open: I'll ping a setup after 8:35 if it holds.`,
+    ...(plan ? { entry: plan.entry, stop: plan.stop, target: plan.target } : {}), extra: { chg: x.chg } };
 }
 export function premarketPing(list: Watch[]): Ping {
   if (!list.length) return { t: "", kind: "tracking", priority: 2, tags: ["sunrise"], title: "Pre-market: no strong runners yet", body: "Nothing is up 8%+ on real volume before the open. I'll keep scanning after 8:35 and ping a setup the moment one qualifies." };
@@ -352,11 +357,12 @@ export function holdSignals(p: Pos, x: Row | undefined, prevLow: number | null, 
 export type RunnerExit = { be: number; part: number; keep: number; trailFrom: number; trailAtr: number };
 export const RUNNER_EXIT: RunnerExit = { be: 1, part: 2, keep: 0.5, trailFrom: 1.5, trailAtr: 2.5 };
 const fmtR = (n: number) => String(Math.round(n * 10) / 10);
-export type Trade = { t: string; avg: number; stop: number; target: number; r1: number; be: boolean; tgtHit: boolean; done: boolean; closeWarned: boolean; src: "setup" | "auto"; mode?: Mode; hi?: number; trail?: number; atr?: number; lastTrail?: number; ex?: RunnerExit; re?: boolean };
+export type Trade = { t: string; avg: number; stop: number; target: number; r1: number; be: boolean; tgtHit: boolean; done: boolean; closeWarned: boolean; src: "setup" | "auto"; mode?: Mode; hi?: number; trail?: number; atr?: number; lastTrail?: number; ex?: RunnerExit; re?: boolean; xh?: "pre" | "post"; stopTold?: boolean; postWarned?: boolean };
 // opts (Lab v13): a re-entry gets fresh levels from today's volatility but keeps its setup's mode (and a runner's exits).
 export function newTrade(p: Pos, x: Row | undefined, plan: { stop: number; target: number; mode?: Mode } | null, ex?: RunnerExit, opts: { mode?: Mode; re?: boolean } = {}): Trade | null {
   if (!p.avg) return null;
-  const avg = p.avg, atr = (x && x.atr) || 0, mode = plan?.mode || opts.mode || "std";
+  // v14: an extended-hours plan (mode "xh") is managed with the runner exits.
+  const avg = p.avg, atr = (x && x.atr) || 0, m0 = plan?.mode || opts.mode || "std", mode: Mode = m0 === "xh" ? "runner" : m0;
   if (plan && plan.stop < avg) {
     const r = avg - plan.stop, rx = mode === "runner" && ex ? { ...ex } : undefined;
     return { t: p.t, avg, stop: plan.stop, target: plan.target > avg + 0.5 * r ? plan.target : rnd(avg + 2 * r), r1: rnd(avg + (rx ? rx.be : 1) * r), be: false, tgtHit: false, done: false, closeWarned: false, src: "setup", mode, hi: avg, trail: plan.stop, atr, lastTrail: plan.stop, ...(rx ? { ex: rx } : {}) };
@@ -389,7 +395,9 @@ export function trailLevel(tr: Trade): number {
   if (hi >= tr.avg + (ex ? ex.trailFrom : 1.5) * r) trail = Math.max(trail, rnd(hi - (ex ? ex.trailAtr : 2) * atr)); // then ride under the high
   return trail;
 }
-export function dayTradeSignals(tr: Trade, x: Row | undefined, mins: number, closeMins: number): Ping[] {
+// v14 o.phase: "pre"/"post" sell pings carry a limit price (market and stop orders don't run then); o.postEnd is when after-hours ends.
+export type XhOpts = { phase?: "pre" | "open" | "post"; postEnd?: number };
+export function dayTradeSignals(tr: Trade, x: Row | undefined, mins: number, closeMins: number, o: XhOpts = {}): Ping[] {
   if (!x || !x.p) return [];
   const p = x.p, out: Ping[] = [];
   if (x.atr) tr.atr = x.atr;
@@ -424,17 +432,33 @@ export function dayTradeSignals(tr: Trade, x: Row | undefined, mins: number, clo
       out.push({ ...base, kind: "breakeven", priority: 3, tags: ["arrow_up"], title: `Raise your ${tr.t} stop to ${money(trail)}`, body: `${tr.t} ${money(p)}, high ${money(tr.hi)}. A stop at ${money(trail)} locks in ${money(trail - tr.avg)} a share. I'll ping you to sell if it drops there.` });
     }
   }
-  if (!tr.closeWarned && mins >= closeMins - 15) {
+  const ph = o.phase || "open", postEnd = o.postEnd ?? closeMins + 240, lim = sellLimit(x.bid, p);
+  if (ph !== "open") for (const w of out) {
+    if (w.kind === "stop" || w.kind === "be_exit") { w.title = `SELL ${tr.t} now: limit at ${px(lim)}`; w.body += ` Extended hours: market and stop orders don't run now, so sell with a limit at ${px(lim)}${x.bid ? `, just under the ${px(x.bid)} bid` : ""}.`; }
+    else if (w.kind === "target") w.body += ` Extended hours: sell with a limit at ${px(lim)}, not a market order.`;
+    else if (w.kind === "breakeven") w.body += " Stop orders don't run in extended hours: my SELL ping is your stop.";
+  }
+  if (ph === "open" && tr.xh === "pre" && !tr.stopTold && !tr.done) {
+    tr.stopTold = true;
+    out.push({ ...base, kind: "real_stop", priority: 4, tags: ["shield"], title: `${tr.t}: place your stop order now`, body: `Regular hours started: you can now place a real stop order at ${px(trail)}.` });
+  }
+  if (ph === "open" && !tr.closeWarned && mins >= closeMins - 15) {
     tr.closeWarned = true;
-    out.push({ ...base, kind: "closeout", priority: 4, tags: ["alarm_clock"], title: `Close ${tr.t} before the bell`, body: `The market closes in 15 minutes. ${tr.t} is ${money(p)}, ${move(p)} from your ${money(tr.avg)} entry. Day trades shouldn't ride overnight.` });
+    out.push({ ...base, kind: "closeout", priority: 4, tags: ["alarm_clock"], title: `${tr.t}: regular hours end in 15 minutes`,
+      body: `Regular hours end in 15 minutes. Sell ${tr.t} before ${clock(closeMins)}, or if you hold into after-hours, your stop order stops working at ${clock(closeMins).replace(/ [AP]M$/, "")} and my SELL ping is your stop until ${clock(postEnd)}. ${tr.t} is ${money(p)}, ${move(p)} from your ${money(tr.avg)} entry.` });
+  }
+  if (ph === "post" && !tr.postWarned && mins >= postEnd - 15) {
+    tr.postWarned = true;
+    out.push({ ...base, kind: "closeout", priority: 5, tags: ["alarm_clock"], title: `Sell ${tr.t}: after-hours ends in 15 minutes`,
+      body: `After-hours ends in 15 minutes: sell ${tr.t} now with a limit at ${px(lim)}. Day trades shouldn't ride overnight. ${tr.t} is ${money(p)}, ${move(p)} from your ${money(tr.avg)} entry.` });
   }
   return out;
 }
 
 // A position seen for the first time (Lab v13): one tracking ping, unless it is already through its stop (or trail), in which case
 // the SELL ping goes out alone. PDC on Nov 27 got "Tracking your trade" and "SELL: stop hit" in the same minute.
-export function openTradePings(tr: Trade, x: Row | undefined, mins: number, closeMins: number): Ping[] {
-  const w = dayTradeSignals(tr, x, mins, closeMins);
+export function openTradePings(tr: Trade, x: Row | undefined, mins: number, closeMins: number, o: XhOpts = {}): Ping[] {
+  const w = dayTradeSignals(tr, x, mins, closeMins, o);
   if (w.some((z) => z.kind === "stop" || z.kind === "be_exit")) return w;
   return [trackingPing(tr), ...w];
 }
@@ -451,7 +475,7 @@ export function quoteRows(res: any, atr: Record<string, number> = {}): Row[] {
     const tr = Date.parse(q.venue_last_trade_time || "") || 0, te = Date.parse(q.venue_last_non_reg_trade_time || "") || 0;
     const p = ext !== null && te > tr ? ext : reg;
     const prev = num(q.adjusted_previous_close);
-    out.push({ t, name: "", p, chg: p && prev ? p / prev - 1 : null, rv: null, vwap: null, hi: null, lo: null, spr: null, atr: atr[t] ?? null, pl: null, status: q.state && q.state !== "active" ? String(q.state) : null });
+    out.push({ t, name: "", p, chg: p && prev ? p / prev - 1 : null, rv: null, vwap: null, hi: null, lo: null, spr: null, atr: atr[t] ?? null, pl: null, status: q.state && q.state !== "active" ? String(q.state) : null, bid: num(q.bid_price) || null });
   }
   return out;
 }
@@ -691,10 +715,151 @@ export function ctNow(d = new Date()) {
   const h = parseInt(o.hour, 10) % 24, m = parseInt(o.minute, 10);
   return { date: `${o.year}-${o.month}-${o.day}`, wd: o.weekday, mins: h * 60 + m, hm: `${h % 12 || 12}:${String(m).padStart(2, "0")} ${h < 12 ? "AM" : "PM"}` };
 }
-// Times in minutes after midnight Central: pre-market checks 7:00–8:30, regular session 8:30–3:00 (12:00 on early-close days).
+// Times in minutes after midnight Central (v14, every hour Robinhood trades): early watch 3:00-6:00 AM (silent), pre-market 6:00-8:30
+// (Robinhood's pre-market opens at 7:00 ET), regular session 8:30-3:00 (12:00 on early-close days), after-hours from the close
+// for 4 hours (to 7:00 PM CT, 8:00 PM ET; 4:00 PM on early-close days). Weekends and holidays are closed all day.
 export function session(d = new Date()) {
   const c = ctNow(d);
-  const close = EARLY.includes(c.date) ? 720 : 900;
-  if (c.wd === "Sat" || c.wd === "Sun" || HOLIDAYS.includes(c.date)) return { open: false, pre: false, close, c };
-  return { open: c.mins >= 510 && c.mins < close, pre: c.mins >= 420 && c.mins < 510, close, c };
+  const close = EARLY.includes(c.date) ? 720 : 900, postEnd = close + 240, m = c.mins;
+  if (c.wd === "Sat" || c.wd === "Sun" || HOLIDAYS.includes(c.date)) return { open: false, pre: false, early: false, post: false, close, postEnd, c };
+  return { open: m >= 510 && m < close, pre: m >= 360 && m < 510, early: m >= 180 && m < 360, post: m >= close && m < postEnd, close, postEnd, c };
+}
+
+// ---------- extended hours (v14, Nov 29 2026) ----------
+// Robinhood trades 7:00 AM-8:00 PM ET: pre-market 6:00-8:30 AM CT and after-hours from the close to 7:00 PM CT. In those hours it
+// takes limit orders only and stop orders wait for the next regular open, so the scanner's SELL ping is the stop.
+// His rule (chat, Nov 29): extended-hours trades risk half his normal runner risk (xhRiskMult 0.5). Nov 27: POM ran $4.33 to $7.39
+// at 6:09-6:11 AM, before the old 7:00 pre-market watch; AEHL doubled at 12:25 PM in after-hours, after the noon close.
+export type Phase = "early" | "pre" | "open" | "post" | "closed";
+export function phaseOf(s: { open: boolean; pre: boolean; early?: boolean; post?: boolean }): Phase { return s.open ? "open" : s.pre ? "pre" : s.post ? "post" : s.early ? "early" : "closed"; }
+// Which minutes the /scan cron does work: early watch every 5 minutes; pre-market and after-hours every minute while he holds
+// anything, pre-market alerts every minute from pmFrom to 8:15, after-hours alerts every 2 minutes to 30 minutes before the end,
+// otherwise every 5 minutes (to notice new positions).
+export function scanDue(s: { open: boolean; pre: boolean; early?: boolean; post?: boolean; close: number; c: { mins: number } }, o: { earlyWatch: boolean; pmAlerts: boolean; pmFrom: number; ahAlerts: boolean }, holding: boolean): boolean {
+  const m = s.c.mins;
+  if (s.open) return true;
+  if (s.early) return o.earlyWatch && m % 5 === 0;
+  if (s.pre) return holding || m % 5 === 0 || (o.pmAlerts && m >= o.pmFrom && m < 495);
+  if (s.post) return holding || m % 5 === 0 || (o.ahAlerts && m < s.close + 210 && (m - s.close) % 2 === 0);
+  return false;
+}
+// Hourly candles since 4:00 AM ET (3:00 AM CT), for "shares traded since 4 AM ET".
+export function pmHours(mins: number) { return Math.min(Math.max(Math.ceil((mins - 180) / 60), 1), 6); }
+export function tickOf(p: number) { return p < 1 ? 0.001 : 0.01; }
+const tk = (n: number) => Math.round(n * 1000) / 1000;
+export function tickUp(p: number) { const t = tickOf(p); return tk(Math.ceil(p / t - 1e-6) * t); }
+export function tickDown(p: number) { const t = tickOf(p); return tk(Math.floor(p / t + 1e-6) * t); }
+export function px(v: number | null | undefined) { return v !== null && v !== undefined && isFinite(v) && v < 1 ? money(v, 3) : money(v); }
+// A sell limit three ticks under the bid (the last trade when there is no bid): marketable, but never a market order.
+export function sellLimit(bid: number | null | undefined, p: number) { const b = bid && bid > 0 ? bid : p; return Math.max(tickOf(b), tickDown(b - 3 * tickOf(b))); }
+
+// ---------- the account (v14 Paper fix) ----------
+// Paper mode only when the account itself is under $10. v13 went by buying power, so a $316 account whose cash was still in PDC
+// (AEHL 10:20 Nov 27, graded +3.05R, three minutes after the PDC sale) got "Paper ... $50".
+export type Acct = { value?: number | null; bp?: number | null };
+export function isPaper(a: Acct | null | undefined) { return (a?.value ?? a?.bp ?? 0) < 10; }
+export type Tied = { t: string; p: number | null; avg: number | null };
+export function cashLine(z: Tied) {
+  const chg = z.p && z.avg ? (z.p / z.avg - 1) * 100 : null;
+  const now = z.p ? `now ${px(z.p)}${chg !== null ? `, ${chg >= 0 ? "+" : "-"}${Math.abs(chg).toFixed(1)}% from your entry` : ""}` : "";
+  return `Your cash is in ${z.t}${now ? ` (${now})` : ""}: sell ${z.t} first if you'd rather have this one.`;
+}
+// The biggest position (by value) is where the cash is.
+export function tiedOf(held: { t: string; qty: number; avg: number | null }[], prices: Record<string, number | null | undefined>): Tied | null {
+  let best: Tied | null = null, bv = -1;
+  for (const h of held) { const p = prices[h.t] ?? null, v = h.qty * (p ?? h.avg ?? 0); if (v > bv) { bv = v; best = { t: h.t, p, avg: h.avg }; } }
+  return best;
+}
+// Setups are sized from unleveraged buying power (his no-margin rule). When that cash is tied up in a position and can't cover the
+// normal plan, the plan is sized on the account's total value and the ping says which position holds the cash.
+export function sizeFor<T extends Setup>(s: T, a: Acct, tied: Tied | null, r: Risk = DEFAULT_RISK): { s: T; paper: boolean } {
+  const paper = isPaper(a), bp = a.bp ?? 0, value = a.value ?? bp;
+  const sz = sizing(s.grade, paper ? 100 : bp, r), base = { ...resize(s, sz.risk, sz.cap), tied: null };
+  if (paper || !tied || !(value > bp)) return { s: base, paper };
+  const fz = sizing(s.grade, value, r), full = resize(s, fz.risk, fz.cap);
+  return full.dollars > bp + 0.005 ? { s: { ...full, tied }, paper } : { s: base, paper };
+}
+
+// ---------- the extended-hours trade plan ----------
+// Buy limit at the price rounded up to the tick, "no higher". Stop at the 15-minute low, clamped to 5-15% under the entry.
+// Shares = floor(equity x runnerRiskPct x xhRiskMult / (entry - stop)), capped at runnerMaxPosPct of equity and by buying power;
+// when buying power can't cover it because the cash is in a position, the size stays and the ping says to sell that first.
+export type XhPlan = { t: string; phase: "pre" | "post"; entry: number; stop: number; target: number; shares: number; dollars: number; riskUsd: number; tied: Tied | null; paper: boolean; short: boolean };
+export function xhPlan(x: Row, phase: "pre" | "post", a: Acct, tied: Tied | null, r: Risk = DEFAULT_RISK, mult = 0.5): XhPlan | null {
+  if (!x.p || !(x.p > 0)) return null;
+  const paper = isPaper(a), equity = paper ? 100 : (a.value ?? a.bp ?? 0), bp = paper ? 100 : (a.bp ?? 0);
+  const entry = tickUp(x.p);
+  let stop = Math.min(Math.max(x.low15 && x.low15 > 0 ? x.low15 : entry * 0.95, entry * 0.85), entry * 0.95);
+  stop = tickDown(stop);
+  if (stop < entry * 0.85 - 1e-9) stop = tickUp(entry * 0.85);
+  const rps = entry - stop;
+  if (!(rps > 0)) return null;
+  let sh = Math.floor(equity * r.runnerRiskPct * mult / rps + 1e-9);
+  const cap = r.runnerMaxPosPct * equity;
+  if (sh * entry > cap) sh = Math.floor(cap / entry + 1e-9);
+  let tiedOut: Tied | null = null, short = false;
+  if (sh * entry > bp + 0.005) { if (tied && !paper) tiedOut = tied; else { sh = Math.floor(bp / entry + 1e-9); short = true; } }
+  sh = Math.max(0, sh);
+  return { t: x.t, phase, entry, stop, target: rnd(entry + 3 * rps), shares: sh, dollars: sh * entry, riskUsd: sh * rps, tied: tiedOut, paper, short };
+}
+export function xhPlanText(pl: XhPlan, close = 900, mult = 0.5) {
+  const when = pl.phase === "pre" ? "before 8:30 AM" : `after ${clock(close)}`;
+  const half = Math.abs(mult - 0.5) < 1e-9 ? "half your normal risk" : `${Math.round(mult * 100)}% of your normal risk`;
+  const usd = (v: number) => money(v, Math.abs(v) < 10 ? 2 : 0);
+  const size = pl.shares >= 1 ? `${pl.shares} shares (${usd(pl.dollars)}) at ${half}${pl.short ? ", capped by your buying power" : ""}: you'd lose about ${usd(pl.riskUsd)} if the stop hits.` : "Your buying power can't cover a share right now.";
+  return `Plan (limit orders only): buy with a limit at ${px(pl.entry)}, no higher. Stop ${px(pl.stop)}: Robinhood won't run a stop order ${when}, so my SELL ping is your stop. ${size}${pl.tied ? " " + cashLine(pl.tied) : ""}${pl.paper ? " Paper trade only: your account is under $10." : ""}`;
+}
+// Saved with the day's armed setups so a fill picks up the plan's levels through planFor() (and counts toward maxBuysPerDay as usual).
+export function xhArmed(pl: XhPlan, now: number): Armed {
+  return { t: pl.t, kind: "limit", entry: pl.entry, stop: pl.stop, target: pl.target, at: now, state: "triggered", paper: pl.paper, mode: "xh", risk: pl.riskUsd, dollars: pl.dollars, shares: pl.shares };
+}
+const pctTxt = (c: number | null | undefined) => ((c || 0) * 100).toFixed(0);
+function newsTxt(x: Watch, none: string) {
+  const news = x.catalyst ? ` News: ${x.catalyst}${x.catalystSrc ? ` (${x.catalystSrc}${x.catalystAge !== null && x.catalystAge !== undefined ? ", " + ago(x.catalystAge) : ""})` : ""}.` : x.newsChecked ? none : "";
+  return news + (x.dilution ? ` Share-offering news: ${x.dilution}.` : "");
+}
+// The PRE-MARKET OPEN ping (first run at or after 6:00 AM CT): up to 5 movers by the premarketPick ranking, and the top one's plan.
+export function pmOpenPing(list: Watch[], plan: XhPlan | null, planTxt: string | null): Ping | null {
+  const l = list.slice(0, 5);
+  if (!l.length) return null;
+  const lines = l.map((x, i) => {
+    const bits = [px(x.p), `up ${pctTxt(x.chg)}%`];
+    if (x.pmVol) bits.push(`${compact(x.pmVol)} shares${x.pmDv ? ` (${usdCompact(x.pmDv)})` : ""} traded since 4 AM ET`);
+    if (x.float) bits.push(`${compact(x.float)}-share float`);
+    return `${i + 1}) ${x.t} ${bits.join(", ")}.${newsTxt(x, " No fresh news found.")}`;
+  });
+  return { t: l[0].t, kind: "pm_open", priority: 4, tags: ["sunrise"], price: l[0].p, ...(plan ? { entry: plan.entry, stop: plan.stop, target: plan.target } : {}),
+    title: `PRE-MARKET OPEN: ${l.map((x) => `${x.t} +${pctTxt(x.chg)}%`).join(", ")}`,
+    body: `${lines.join("\n")}${planTxt ? `\nTop pick ${l[0].t}. ${planTxt}` : ""}\nPre-market is thin and fast: a fade can take 30% in minutes.`, extra: { chg: l[0].chg } };
+}
+// After-hours runners: the runner universe ($0.50-$30, float up to 20M, not halted, spread within 2x the regular runner limits) up
+// ahAlertChg from the regular close on ahAlertDollarVol traded after hours. The move is tradeAllDay.price against price(session=
+// "regular") and the volume is volumePostMarket (both checked with preview_scan Nov 29 on Friday's after-hours: AEHL +10.6%, 2.4M).
+export function ahScan(o: { minPrice: number; maxPrice: number; minChg: number }) {
+  return {
+    filters: [
+      { filter_type: "FILTER_TYPE_INSTRUMENT_TYPE", predicate: "=", values: ["STOCK"] },
+      { filter_type: "FILTER_TYPE_LAST", predicate: "BETWEEN", values: [String(o.minPrice), String(o.maxPrice)] },
+      { expression: 'tradeAllDay.price / price(session="regular") - 1', predicate: ">=", values: [String(o.minChg)], display_title: "AH chg" },
+      { expression: "fundamental.sharesFloat", predicate: "<=", values: [String(RUNNER_MAX_FLOAT)], display_title: "Float" },
+      { expression: "volumePostMarket", predicate: ">=", values: ["50000"], display_title: "AH volume" },
+    ],
+    columns: [{ display_name: "Spread $", expression: "quote.spread" }, { display_name: "Low 15m", expression: LOW15 }, ...HALT_COLS],
+  };
+}
+export type AhOpts = { minPrice: number; maxPrice: number; minChg: number; minDollarVol: number; maxSpread: number; maxSpreadLow: number };
+export function ahAlertPick(rows: Row[], o: AhOpts): Watch[] {
+  return rows.map((x) => ({ ...x, pmRv: null, pmDv: x.ahVol && x.p ? x.ahVol * x.p : null, score: x.ahChg ?? 0 }))
+    .filter((x) => !!x.p && x.p >= o.minPrice && x.p <= o.maxPrice && (x.ahChg ?? 0) >= o.minChg && (x.pmDv ?? 0) >= o.minDollarVol
+      && x.float !== null && x.float !== undefined && x.float <= RUNNER_MAX_FLOAT && !halted(x) && !noCall(x.t, x.name)
+      && !(x.spr && x.spr > 0 && x.spr / (x.p as number) > 2 * ((x.p as number) < 2 ? o.maxSpreadLow : o.maxSpread)))
+    .sort((a, b) => b.score - a.score);
+}
+export function ahAlertPing(x: Watch, close: number, plan: XhPlan | null, planTxt: string): Ping {
+  const bits = [`up ${pctTxt(x.ahChg)}% since the ${clock(close)} close`];
+  if (x.ahVol) bits.push(`${compact(x.ahVol)} shares${x.pmDv ? ` (${usdCompact(x.pmDv)})` : ""} traded after hours`);
+  if (x.float) bits.push(`${compact(x.float)}-share float`);
+  return { t: x.t, kind: "ah_runner", priority: 4, tags: ["night_with_stars", "rocket"], price: x.p, ...(plan ? { entry: plan.entry, stop: plan.stop, target: plan.target } : {}),
+    title: `AFTER-HOURS RUNNER: ${x.t} +${pctTxt(x.ahChg)}% at ${px(x.p)}`,
+    body: `${x.t} ${bits.join(", ")}.${newsTxt(x, " No fresh news found: be careful, this may be pure hype.")} ${planTxt} After-hours is thin and fast: a fade can take 30% in minutes.`, extra: { chg: x.chg } };
 }

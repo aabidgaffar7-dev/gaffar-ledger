@@ -20,7 +20,7 @@ These four need the setup key from Vault (`ledger_setup_key`) as `?k=`. The cron
 | Endpoint | What it does |
 | --- | --- |
 | `GET /status?k=[&refresh=1]` | Health: Robinhood connection and token expiry, market session, account, config, recent runs and signals |
-| `GET /dry?k=[&pm=1\|&runners=1]` | Today's setups, the pre-market list or the runner universe, without pinging |
+| `GET /dry?k=[&pm=1\|&runners=1\|&xh=1[&at=ISO time]]` | Today's setups, the pre-market list, the runner universe, or (v14) the extended-hours pings as they would read at a given time, without pinging |
 | `GET /replay?k=&d=YYYY-MM-DD&t=A,B[&v=...]` | Replays tickers on a past day's 1-minute bars with the live rules or up to 6 rule variants |
 | `GET /grade?k=&d=YYYY-MM-DD[&write=1]` | Scores every setup ping of a day; `write=1` saves the outcome and R to `ledger.signals` |
 
@@ -39,6 +39,8 @@ In a Claude Code cloud session: `npm install --prefix /tmp/denoinst deno`, then 
 ## Deploy
 
 Supabase `deploy_edge_function`: project `peeivzvkroauhuudwmkc`, name `ledger`, entrypoint `index.ts`, verify_jwt **false**, with **both** files (`scanner/index.ts` and `scanner/logic.ts`, side by side, since index.ts imports `./logic.ts`). Then confirm `list_edge_functions` shows the new version.
+
+Since v14 the deployed copies are an esbuild build of these sources (whitespace minified, types stripped) to keep the deploy small. Test and type-check the sources here, then build and deploy.
 
 ## Safety rules
 

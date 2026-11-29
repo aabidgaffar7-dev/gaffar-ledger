@@ -605,3 +605,214 @@ Deno.test("gradePing: a setup ping scored on 1-minute bars as if he took it exac
   assertEquals(gradePing([], { kind: "pullback", entry: 1, stop: 0.9, target: 1.2, at: 0, runner: true }).outcome, "no_data");
   assertEquals(gradePing(upBars(), { kind: "pullback", entry: 1, stop: 1.1, target: 1.2, at: at("8:40"), runner: true }).why, "bad levels");
 });
+
+// ---------- v14 (Nov 29 2026): every hour Robinhood trades, extended-hours plans at half risk, the Paper fix ----------
+import { ahAlertPick, ahAlertPing, ahScan, DEFAULT_RISK, isPaper, phaseOf, pmHours, pmOpenPing, scanDue, sizeFor, tickDown, tickUp, xhArmed, xhPlan, xhPlanText, type Pos } from "../scanner/logic.ts";
+
+Deno.test("session v14: early 3-6 AM, pre-market from 6:00, after-hours to 7:00 PM, closed otherwise", () => {
+  const at = (iso: string) => phaseOf(session(new Date(iso)));
+  assertEquals(at("2026-11-30T08:59:00Z"), "closed"); // Mon 2:59 AM CT
+  assertEquals(at("2026-11-30T09:00:00Z"), "early");  // 3:00 AM
+  assertEquals(at("2026-11-30T11:59:00Z"), "early");  // 5:59 AM
+  assertEquals(at("2026-11-30T12:00:00Z"), "pre");    // 6:00 AM (7:00 ET, Robinhood's pre-market opens)
+  assertEquals(at("2026-11-30T14:29:00Z"), "pre");
+  assertEquals(at("2026-11-30T14:30:00Z"), "open");   // 8:30 AM
+  assertEquals(at("2026-11-30T20:59:00Z"), "open");
+  assertEquals(at("2026-11-30T21:00:00Z"), "post");   // 3:00 PM
+  assertEquals(at("2026-12-01T00:59:00Z"), "post");   // 6:59 PM
+  assertEquals(at("2026-12-01T01:00:00Z"), "closed"); // 7:00 PM (8:00 ET): after-hours is over
+  const s = session(new Date("2026-11-30T21:30:00Z"));
+  assertEquals([s.open, s.pre, s.early, s.post, s.close, s.postEnd], [false, false, false, true, 900, 1140]);
+  // early close (Dec 24 2026): regular session to 12:00, after-hours 12:00-4:00 PM
+  assertEquals(at("2026-12-24T17:59:00Z"), "open");
+  assertEquals(at("2026-12-24T18:00:00Z"), "post");
+  assertEquals(at("2026-12-24T21:59:00Z"), "post");
+  assertEquals(at("2026-12-24T22:00:00Z"), "closed");
+  assertEquals(session(new Date("2026-12-24T20:00:00Z")).postEnd, 960);
+  // weekends, the cron's Sunday-evening minutes and holidays stay closed
+  assertEquals(at("2026-11-29T12:00:00Z"), "closed"); // Sunday 6 AM
+  assertEquals(at("2026-11-30T01:00:00Z"), "closed"); // Sunday 7 PM
+  assertEquals(at("2026-11-28T21:30:00Z"), "closed"); // Saturday 3:30 PM
+  assertEquals(at("2026-12-25T12:30:00Z"), "closed"); // Christmas 6:30 AM
+  assertEquals(at("2027-01-01T21:30:00Z"), "closed"); // New Year's Day after-hours
+  // CDT (UTC-5): 3:00 AM CT is 08:00 UTC and 7:00 PM CT is 00:00 UTC
+  assertEquals(at("2027-06-01T08:00:00Z"), "early");
+  assertEquals(at("2027-06-02T00:00:00Z"), "closed");
+  assertEquals([pmHours(180), pmHours(360), pmHours(365), pmHours(500)], [1, 3, 4, 6]);
+});
+
+Deno.test("scanDue v14: early every 5 minutes, pre/post every minute while holding, alerts on their cadence", () => {
+  const o = { earlyWatch: true, pmAlerts: true, pmFrom: 360, ahAlerts: true };
+  const due = (iso: string, holding = false, oo = o) => scanDue(session(new Date(iso)), oo, holding);
+  assertEquals(due("2026-11-30T09:00:00Z"), true);   // 3:00 early watch
+  assertEquals(due("2026-11-30T09:01:00Z"), false);
+  assertEquals(due("2026-11-30T09:05:00Z", false, { ...o, earlyWatch: false }), false);
+  assertEquals(due("2026-11-30T12:01:00Z"), true);   // 6:01: pre-market alerts every minute
+  assertEquals(due("2026-11-30T14:16:00Z"), false);  // 8:16, nothing held: every 5 minutes
+  assertEquals(due("2026-11-30T14:16:00Z", true), true); // holding: every minute
+  assertEquals(due("2026-11-30T15:16:00Z"), true);   // regular session: every minute
+  assertEquals(due("2026-11-30T21:02:00Z"), true);   // 3:02 PM: after-hours alerts every 2 minutes
+  assertEquals(due("2026-11-30T21:03:00Z"), false);
+  assertEquals(due("2026-11-30T21:03:00Z", true), true);
+  assertEquals(due("2026-12-01T00:32:00Z"), false);  // 6:32 PM: no alerts in the last 30 minutes
+  assertEquals(due("2026-12-01T00:35:00Z"), true);   // still looks for new positions every 5 minutes
+  assertEquals(due("2026-11-29T21:00:00Z", true), false); // Sunday
+});
+
+Deno.test("xhPlan: limit at the tick above, stop at the 15-minute low clamped 5-15% under, half risk, caps", () => {
+  assertEquals([tickUp(4.331), tickUp(4.33), tickUp(0.4561), tickUp(0.456), tickDown(0.4569), tickDown(7.389)], [4.34, 4.33, 0.457, 0.456, 0.456, 7.38]);
+  const acct = { value: 316, bp: 300 };
+  // POM at 6:09 AM Nov 27: $4.331 with a $4.10 15-minute low
+  const a = xhPlan(row({ t: "POM", p: 4.331, low15: 4.10 }), "pre", acct, null, DEFAULT_RISK, 0.5)!;
+  assertEquals([a.entry, a.stop, a.shares], [4.34, 4.1, 32]); // floor(316 x 5% x 0.5 / 0.24)
+  assert(Math.abs(a.riskUsd - 32 * (4.34 - 4.1)) < 1e-9);
+  assertEquals(xhPlan(row({ p: 10, low15: 7 }), "pre", acct, null, DEFAULT_RISK, 0.5)!.stop, 8.5, "30% under: clamped to 15%");
+  assertEquals(xhPlan(row({ p: 10, low15: 9.9 }), "pre", acct, null, DEFAULT_RISK, 0.5)!.stop, 9.5, "1% under: widened to 5%");
+  assertEquals(xhPlan(row({ p: 10, low15: null }), "post", acct, null, DEFAULT_RISK, 0.5)!.stop, 9.5, "no candle data: 5%");
+  assertEquals(xhPlan(row({ p: 10, low15: 10.4 }), "post", acct, null, DEFAULT_RISK, 0.5)!.stop, 9.5, "a stale low above the price: 5%");
+  const cheap = xhPlan(row({ p: 0.501, low15: 0.3 }), "pre", acct, null, DEFAULT_RISK, 0.5)!;
+  assertEquals([cheap.entry, cheap.stop], [0.501, 0.426], "sub-$1 ticks, and the 15% clamp stays inside 15%");
+  // xhRiskMult scales the risk
+  const half = xhPlan(row({ p: 2, low15: 1.8 }), "pre", acct, null, DEFAULT_RISK, 0.5)!;
+  const full = xhPlan(row({ p: 2, low15: 1.8 }), "pre", acct, null, DEFAULT_RISK, 1)!;
+  assertEquals([half.shares, full.shares], [39, 79]);
+  // capped at runnerMaxPosPct of the account: 158 shares of a $2 stock would be $316, the cap is $158
+  assertEquals(xhPlan(row({ p: 2, low15: 1.9 }), "pre", { value: 316, bp: 316 }, null, DEFAULT_RISK, 1)!.shares, 79);
+  // buying power can't cover it and nothing is held: capped by buying power
+  const short = xhPlan(row({ p: 10, low15: 9.5 }), "pre", { value: 316, bp: 50 }, null, DEFAULT_RISK, 0.5)!;
+  assertEquals([short.shares, short.tied], [5, null]);
+  // the cash is tied up in a position: keep the normal size and say where the cash is
+  const tied = xhPlan(row({ p: 10, low15: 9.5 }), "pre", { value: 316, bp: 16.45 }, { t: "PDC", p: 0.9, avg: 0.71 }, DEFAULT_RISK, 0.5)!;
+  assertEquals([tied.shares, tied.tied?.t], [15, "PDC"]);
+  assert(xhPlanText(tied, 900, 0.5).includes("Your cash is in PDC (now $0.900, +26.8% from your entry): sell PDC first if you'd rather have this one."), xhPlanText(tied, 900, 0.5));
+  assertEquals(xhPlan(row({ p: null }), "pre", acct, null, DEFAULT_RISK, 0.5), null);
+});
+
+Deno.test("xhPlanText: limit-order wording for pre-market and after-hours", () => {
+  const pl = xhPlan(row({ t: "AEHL", p: 9.995, low15: 9.2 }), "post", { value: 316, bp: 300 }, null, DEFAULT_RISK, 0.5)!;
+  assertEquals(xhPlanText(pl, 900, 0.5), "Plan (limit orders only): buy with a limit at $10.00, no higher. Stop $9.20: Robinhood won't run a stop order after 3:00 PM, so my SELL ping is your stop. 9 shares ($90) at half your normal risk: you'd lose about $7.20 if the stop hits.");
+  assert(xhPlanText({ ...pl, phase: "pre" }, 900, 0.5).includes("Robinhood won't run a stop order before 8:30 AM, so my SELL ping is your stop."));
+  assert(xhPlanText(pl, 720, 0.5).includes("after 12:00 PM"), "early-close day");
+  const arm = xhArmed(pl, 1000);
+  assertEquals([arm.mode, arm.state, arm.entry, arm.stop, arm.shares], ["xh", "triggered", 10, 9.2, 9]);
+  assertEquals(planFor([arm], "AEHL").plan, { stop: 9.2, target: arm.target, mode: "xh" }, "a fill picks up the plan's levels");
+});
+
+Deno.test("Paper fix: Paper only under $10 of total value; tied-up cash is sized on total value with a sell-first line", () => {
+  assertEquals([isPaper({ value: 316, bp: 16.45 }), isPaper({ value: 9.5, bp: 9.5 }), isPaper({ value: 316, bp: 3 })], [false, true, false]);
+  // AEHL 10:20 Nov 27: a $316 account with $16 of buying power three minutes after the PDC sale
+  const s = setup(row({ t: "AEHL", p: 10.95, vwap: 10.4, hi: 11.0, lo: 9.8, atr: 0.15, rv: 3.2, chg: 0.12, spr: 0.01 }), 2, 16.45)!;
+  const z = sizeFor(s, { value: 316, bp: 16.45 }, { t: "PDC", p: 0.9, avg: 0.71 });
+  assertEquals(z.paper, false);
+  assert(z.s.dollars > 16.45 && z.s.tied?.t === "PDC");
+  const w = setupPing(z.s, z.paper, 16.45);
+  assert(!w.title.startsWith("Paper"), w.title);
+  assert(w.body.includes("Your cash is in PDC (now $0.900, +26.8% from your entry): sell PDC first if you'd rather have this one."), w.body);
+  assert(!w.body.includes("all your cash"), w.body);
+  const n = sizeFor(s, { value: 316, bp: 316 }, null);
+  assertEquals(n.s.tied, null);
+  assert(!setupPing(n.s, false, 316).body.includes("Your cash is in"));
+  assertEquals(sizeFor(s, { value: 316, bp: 316 }, { t: "PDC", p: 0.9, avg: 0.71 }).s.tied, null, "buying power covers it: no line");
+  const p = sizeFor(s, { value: 8, bp: 8 }, null);
+  assertEquals(p.paper, true);
+  assert(setupPing(p.s, p.paper, 8).title.startsWith("Paper "));
+});
+
+Deno.test("pmOpenPing: up to 5 movers with volume since 4 AM ET, float, news flags and the top one's plan", () => {
+  const rows = [
+    row({ t: "POM", p: 4.331, chg: 0.45, pmVol: 750000, float: 4e6, avgVol: 2e6, low15: 4.1 }),
+    row({ t: "AAA", p: 2.5, chg: 0.3, pmVol: 900000, float: 15e6, avgVol: 1e6 }),
+    row({ t: "BBB", p: 1.2, chg: 0.2, pmVol: 1e6, float: 8e6, avgVol: 2e6 }),
+    row({ t: "CCC", p: 6, chg: 0.12, pmVol: 200000, float: 30e6, avgVol: 1e6 }),
+    row({ t: "DDD", p: 3, chg: 0.1, pmVol: 300000, float: 10e6, avgVol: 1e6 }),
+    row({ t: "EEE", p: 5, chg: 0.09, pmVol: 150000, float: 12e6, avgVol: 1e6 }),
+    row({ t: "ANT", p: 5, chg: 0.5, pmVol: 5e6, float: 1e6, avgVol: 1e6 }),
+  ];
+  const list = premarketPick(rows, 8, 500000);
+  assert(!list.some((x) => x.t === "ANT"), "no calls on ANT");
+  assertEquals(list[0].t, "POM");
+  const pl = xhPlan(list[0], "pre", { value: 316, bp: 300 }, null, DEFAULT_RISK, 0.5)!;
+  const w = pmOpenPing(list, pl, xhPlanText(pl, 900, 0.5))!;
+  assert(w.title.startsWith("PRE-MARKET OPEN: POM +45%"), w.title);
+  assertEquals(w.body.split("\n").filter((l) => /^\d\) /.test(l)).length, 5);
+  assert(w.body.includes("1) POM $4.33, up 45%, 750K shares ($3.2M) traded since 4 AM ET, 4M-share float."), w.body);
+  assert(w.body.includes("Plan (limit orders only): buy with a limit at $4.34, no higher. Stop $4.10"), w.body);
+  assertEquals([w.t, w.entry, w.stop], ["POM", 4.34, 4.1]);
+  assertEquals(pmOpenPing([], null, null), null, "nothing qualifies: no ping");
+  const flagged = pmOpenPing([{ ...list[0], catalyst: "FDA clearance", catalystSrc: "GlobeNewswire", catalystAge: 12 }, { ...list[1], dilution: "pricing of $5M offering" }], null, null)!;
+  assert(flagged.body.includes("News: FDA clearance (GlobeNewswire, 12m ago)."), flagged.body);
+  assert(flagged.body.includes("Share-offering news: pricing of $5M offering."), flagged.body);
+  const pa = pmAlertPing(list[0], pl, xhPlanText(pl, 900, 0.5));
+  assert(pa.body.includes("Plan (limit orders only)") && !pa.body.includes("keep it to half your cash"), pa.body);
+  assertEquals(pa.stop, 4.1);
+  assert(pmAlertPing(list[0]).body.includes("use a limit order"), "without a plan the old guidance stays");
+});
+
+Deno.test("ahAlertPick: runner universe up 20%+ since the close on $1M+ after-hours volume; no halts, wide spreads or no-calls", () => {
+  const o = { minPrice: 0.5, maxPrice: 30, minChg: 0.2, minDollarVol: 1_000_000, maxSpread: 0.012, maxSpreadLow: 0.015 };
+  const rows = [
+    row({ t: "AEHL", p: 14.19, ahChg: 0.9, ahVol: 2.4e6, float: 5e6, spr: 0.1 }),
+    row({ t: "LOWV", p: 3, ahChg: 0.5, ahVol: 200000, float: 5e6 }),
+    row({ t: "SMALL", p: 3, ahChg: 0.15, ahVol: 2e6, float: 5e6 }),
+    row({ t: "BIGF", p: 3, ahChg: 0.4, ahVol: 2e6, float: 50e6 }),
+    row({ t: "HALT", p: 3, ahChg: 0.4, ahVol: 2e6, float: 5e6, status: "HALTED" }),
+    row({ t: "WIDE", p: 1.5, ahChg: 0.4, ahVol: 2e6, float: 5e6, spr: 0.06 }),
+    row({ t: "OKSP", p: 1.5, ahChg: 0.3, ahVol: 2e6, float: 5e6, spr: 0.04 }),
+    row({ t: "PENNY", p: 0.3, ahChg: 0.8, ahVol: 2e7, float: 5e6 }),
+    row({ t: "ANTU", p: 5, ahChg: 0.5, ahVol: 2e6, float: 5e6 }),
+    row({ t: "NOFL", p: 5, ahChg: 0.5, ahVol: 2e6, float: null }),
+  ];
+  const picks = ahAlertPick(rows, o);
+  assertEquals(picks.map((x) => x.t), ["AEHL", "OKSP"]);
+  const pl = xhPlan(picks[0], "post", { value: 316, bp: 300 }, null, DEFAULT_RISK, 0.5)!;
+  const w = ahAlertPing(picks[0], 900, pl, xhPlanText(pl, 900, 0.5));
+  assert(w.title.startsWith("AFTER-HOURS RUNNER: AEHL +90% at $14.19"), w.title);
+  assert(w.body.includes("2.4M shares ($34M) traded after hours") && w.body.includes("after 3:00 PM, so my SELL ping is your stop"), w.body);
+  assertEquals([w.entry, w.stop], [pl.entry, pl.stop]);
+  const sc = JSON.stringify(ahScan({ minPrice: 0.5, maxPrice: 30, minChg: 0.2 }));
+  assert(sc.includes('tradeAllDay.price / price(session=\\"regular\\") - 1') && sc.includes("volumePostMarket") && sc.includes("Low 15m"), sc);
+});
+
+Deno.test("closeout wording v14: the regular close with the after-hours option, and the after-hours end", () => {
+  const p: Pos = { t: "XYZ", qty: 100, today: 100, avg: 10 };
+  const tr = newTrade(p, row({ atr: 0.05 }), { stop: 9.8, target: 10.4 })!;
+  const reg = dayTradeSignals(tr, row({ p: 10.1 }), 885, 900, { phase: "open", postEnd: 1140 });
+  assertEquals(reg.map((w) => w.kind), ["closeout"]);
+  assert(reg[0].body.startsWith("Regular hours end in 15 minutes. Sell XYZ before 3:00 PM, or if you hold into after-hours, your stop order stops working at 3:00 and my SELL ping is your stop until 7:00 PM."), reg[0].body);
+  const half = newTrade(p, row({ atr: 0.05 }), { stop: 9.8, target: 10.4 })!;
+  const e = dayTradeSignals(half, row({ p: 10.1 }), 705, 720, { phase: "open", postEnd: 960 });
+  assert(e[0].body.startsWith("Regular hours end in 15 minutes. Sell XYZ before 12:00 PM, or if you hold into after-hours, your stop order stops working at 12:00 and my SELL ping is your stop until 4:00 PM."), e[0].body);
+  assertEquals(dayTradeSignals(tr, row({ p: 10.1, bid: 10.08 }), 1000, 900, { phase: "post", postEnd: 1140 }), []);
+  const post = dayTradeSignals(tr, row({ p: 10.1, bid: 10.08 }), 1125, 900, { phase: "post", postEnd: 1140 });
+  assertEquals(post.map((w) => w.kind), ["closeout"]);
+  assert(post[0].body.startsWith("After-hours ends in 15 minutes: sell XYZ now with a limit at $10.05. Day trades shouldn't ride overnight."), post[0].body);
+  assertEquals(dayTradeSignals(tr, row({ p: 10.1, bid: 10.08 }), 1126, 900, { phase: "post", postEnd: 1140 }), [], "once");
+  const late = newTrade(p, row({ atr: 0.05 }), { stop: 9.8, target: 10.4 })!;
+  assertEquals(dayTradeSignals(late, row({ p: 10.1, bid: 10.08 }), 1000, 900, { phase: "post", postEnd: 1140 }), [], "bought after the close: no regular closeout");
+});
+
+Deno.test("extended-hours SELL ping: a limit a few ticks under the bid, since stop and market orders don't run", () => {
+  const p: Pos = { t: "POM", qty: 32, today: 32, avg: 4.34 };
+  const tr = newTrade(p, row({ atr: 0.1 }), { stop: 4.1, target: 5.06, mode: "xh" })!;
+  assertEquals(tr.mode, "runner", "extended-hours plans are managed like runners");
+  const w = dayTradeSignals(tr, row({ p: 4.05, bid: 4.04 }), 400, 900, { phase: "pre", postEnd: 1140 });
+  assertEquals(w.map((z) => z.kind), ["stop"]);
+  assertEquals(w[0].title, "SELL POM now: limit at $4.01");
+  assert(w[0].body.includes("limit at $4.01"), w[0].body);
+  const c = newTrade({ t: "PDC", qty: 300, today: 300, avg: 0.8 }, row({}), { stop: 0.72, target: 1.04, mode: "xh" })!;
+  assertEquals(dayTradeSignals(c, row({ p: 0.7 }), 1000, 900, { phase: "post", postEnd: 1140 })[0].title, "SELL PDC now: limit at $0.697", "no bid: priced off the last trade, $0.001 ticks");
+  const r = newTrade(p, row({ atr: 0.1 }), { stop: 4.1, target: 5.06, mode: "xh" })!;
+  assertEquals(dayTradeSignals(r, row({ p: 4.05, bid: 4.04 }), 600, 900)[0].title, "SELL POM: stop hit", "regular hours keep the plain stop ping");
+});
+
+Deno.test("pre-market trade: the first regular-session run says to place a real stop", () => {
+  const tr = newTrade({ t: "POM", qty: 32, today: 32, avg: 4.34 }, row({ atr: 0.1 }), { stop: 4.1, target: 5.06, mode: "xh" })!;
+  tr.xh = "pre";
+  assertEquals(dayTradeSignals(tr, row({ p: 4.3, bid: 4.29 }), 500, 900, { phase: "pre", postEnd: 1140 }), []);
+  const w = dayTradeSignals(tr, row({ p: 4.3 }), 510, 900, { phase: "open", postEnd: 1140 });
+  assertEquals(w.map((z) => z.kind), ["real_stop"]);
+  assertEquals(w[0].body, "Regular hours started: you can now place a real stop order at $4.10.");
+  assertEquals(dayTradeSignals(tr, row({ p: 4.3 }), 511, 900, { phase: "open", postEnd: 1140 }), [], "once");
+  const reg = newTrade({ t: "POM", qty: 32, today: 32, avg: 4.34 }, row({ atr: 0.1 }), { stop: 4.1, target: 5.06, mode: "xh" })!;
+  assertEquals(dayTradeSignals(reg, row({ p: 4.3 }), 600, 900, { phase: "open" }), [], "a regular-session trade never gets it");
+});
