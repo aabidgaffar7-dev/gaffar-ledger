@@ -1,0 +1,19 @@
+# Secrets and local env files never go in this repo
+.env
+.env.*
+*.pem
+*.key
+secrets/
+
+# Tooling noise
+node_modules/
+.deno/
+supabase/.temp/
+coverage/
+*.log
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
