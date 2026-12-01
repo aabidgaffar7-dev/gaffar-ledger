@@ -8,7 +8,7 @@ Aabid's always-on stock scanner. While the market is open it watches his Robinho
   - `scanner/index.ts`: routes, cron handlers and all I/O (database, Robinhood, news feeds, ntfy).
   - `scanner/logic.ts`: the pure rules. No I/O, unit tested.
 
-> **Note:** `scanner/index.ts` is not in this repo yet. His brokerage account number is written into it, so it waits for Aabid's OK (or for the number to move to `ledger.kv`). Exact copies are in `ledger.files` and `ledger.file_history`.
+> **Note:** since v14.1 (Nov 29) his brokerage account number lives only in `ledger.kv` (`rh_account`, read at runtime and masked from logs), so `scanner/index.ts` is in this repo. Never put the number in code, commits or issues.
 - pg_cron calls it: **`ledger-scan`** every minute (`POST /scan`) and **`ledger-fast`** every 15 seconds (`POST /fast`), plus a daily `ledger-cron-cleanup`.
 - Its state lives in tables in schema **`ledger`**: `kv` (config and day state), `signals` (every ping), `runs`, `seen`, `candidates`, `notices`, `lab_replays`, `files` and `file_history` (copies of this code), `changelog`.
 - Secrets are read at runtime from Supabase Vault (`ledger_key`, `ledger_setup_key`) and `ledger.kv` (Robinhood tokens, ntfy topic). They are never in this repo.

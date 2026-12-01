@@ -294,8 +294,10 @@ export function premarketPing(list: Watch[]): Ping {
 }
 
 // Setups already sent: breakouts wait for price to clear the entry.
-export type Armed = { t: string; kind: string; entry: number; stop: number; target: number; at: number; state: "armed" | "triggered" | "dead"; paper: boolean; mode?: Mode; risk?: number; dollars?: number; shares?: number };
-export function armedSignals(a: Armed, x: Row | undefined, now: number, risk: number): Ping[] {
+// v14.1: tied = where the cash is when the setup was sized on total value (sizeFor), so the TRIGGERED ping repeats the sell-first line.
+export type Armed = { t: string; kind: string; entry: number; stop: number; target: number; at: number; state: "armed" | "triggered" | "dead"; paper: boolean; mode?: Mode; risk?: number; dollars?: number; shares?: number; tied?: Tied | null };
+// o.held: what he holds now (no line once the tied position is sold); o.tiedP: its current price (left out rather than stale).
+export function armedSignals(a: Armed, x: Row | undefined, now: number, risk: number, o: { held?: Set<string>; tiedP?: number | null } = {}): Ping[] {
   if (a.state !== "armed" || !x || !x.p) return [];
   const p = x.p;
   if (p <= a.stop || now - a.at > 90 * 60000) { a.state = "dead"; return []; }
@@ -303,14 +305,25 @@ export function armedSignals(a: Armed, x: Row | undefined, now: number, risk: nu
   a.state = "triggered";
   const size = a.dollars && a.shares ? `Buy about ${shares(a.shares)} shares (${money(a.dollars, 0)}); the stop costs about ${money(a.risk ?? risk, (a.risk ?? risk) < 10 ? 2 : 0)}.` : `Size it so the stop costs about ${money(a.risk ?? risk)}.`;
   const exit = a.mode === "runner" ? "No fixed target: I'll trail it and tell you when to sell." : `Target ${money(a.target)}. Once you buy, I'll track it and tell you when to sell.`;
+  const cash = a.tied && !a.paper && (!o.held || o.held.has(a.tied.t)) ? " " + cashLine({ ...a.tied, p: o.tiedP ?? null }) : "";
   return [{ t: a.t, kind: "triggered", priority: a.paper ? 2 : 5, quiet: a.paper, tags: ["rotating_light"], price: p, entry: a.entry, stop: a.stop, target: a.target,
-    title: `TRIGGERED: ${a.t} broke ${money(a.entry)}`, body: `Now ${money(p)}. Stop ${money(a.stop)}. ${size} ${exit}` }];
+    title: `TRIGGERED: ${a.t} broke ${money(a.entry)}`, body: `Now ${money(p)}. Stop ${money(a.stop)}. ${size} ${exit}${cash}` }];
+}
+// The armed record of a setup ping (pickSetup); v14.1 keeps tied (never on paper pings).
+export function armOf(b: Setup, paper: boolean, now: number): Armed {
+  return { t: b.t, kind: b.kind, entry: b.entry, stop: b.stop, target: b.target, at: now, state: b.kind === "breakout" ? "armed" : "triggered", paper, mode: b.mode, risk: b.riskUsd, dollars: b.dollars, shares: b.shares,
+    ...(b.tied && !paper ? { tied: b.tied } : {}) };
 }
 
 // ---------- positions ----------
 export type Pos = { t: string; qty: number; today: number; avg: number | null };
 // Shares carried from a previous day make it a swing position; a position opened today is a day trade.
 export function isSwing(p: Pos) { return p.qty - p.today > 1e-6; }
+// v14.1: pre-market and after-hours check holdings every minute only for day trades (bought today, or a trade opened in extended hours);
+// swing positions like NVDA are checked every 5 minutes, so holding one doesn't spend ~5 Robinhood calls a minute for hours.
+export function dayTradeHeld(list: Pos[], trades: Record<string, { xh?: "pre" | "post" }> = {}): boolean {
+  return list.some((p) => p.qty > 0 && !NO_CALLS.has(p.t) && (!isSwing(p) || !!trades[p.t]?.xh));
+}
 
 // Sell warnings on swing positions (like NVDA). Each kind fires at most once a day per ticker (the caller dedupes).
 // When the morning edition has set an exit for the holding (sell on a close below a level), the pings follow that plan:
@@ -374,12 +387,18 @@ export function newTrade(p: Pos, x: Row | undefined, plan: { stop: number; targe
 }
 // Re-entries (Lab v13): a setup armed before an earlier trade on the same ticker closed today is stale. PDC on Nov 27: the re-entry
 // at $0.79 kept the 9:32 setup's $0.65 stop, an 18% risk. A re-entry gets fresh levels instead (newTrade's auto levels).
-export function planFor(armed: Armed[], t: string, closedAt?: number | null): { plan: { stop: number; target: number; mode?: Mode } | null; mode?: Mode; re: boolean } {
-  const a = armed.filter((z) => z.t === t).pop();
+// v14.1 (o.open, o.fill): in regular hours an extended-hours plan (mode "xh") is ignored, and in any phase a plan whose entry is more
+// than PLAN_MAX_GAP from his fill is stale: fresh auto levels (a 6:05 AM $4 plan's $3.60 stop on a $9 buy at 10:00 was a 60% risk).
+export const PLAN_MAX_GAP = 0.2;
+export function planFor(armed: Armed[], t: string, closedAt?: number | null, o: { open?: boolean; fill?: number | null } = {}): { plan: { stop: number; target: number; mode?: Mode } | null; mode?: Mode; re: boolean } {
+  const a = armed.filter((z) => z.t === t && !(o.open && z.mode === "xh")).pop();
   if (!a) return { plan: null, re: false };
   if (closedAt && a.at <= closedAt) return { plan: null, mode: a.mode, re: true };
+  if (o.fill && o.fill > 0 && Math.abs(a.entry - o.fill) > PLAN_MAX_GAP * o.fill) return { plan: null, mode: a.mode, re: false };
   return { plan: { stop: a.stop, target: a.target, mode: a.mode }, mode: a.mode, re: false };
 }
+// v14.1: an extended-hours plan doesn't keep the 8:35 morning plan from arming (LAB_NOTES backlog 00).
+export function hasDayPlan(armed: Armed[], t: string) { return armed.some((a) => a.t === t && a.mode !== "xh"); }
 export function trackingPing(tr: Trade): Ping {
   const exit = tr.mode === "runner" ? "No fixed target: the stop trails the move up" : `target ${money(tr.target)}, then the stop trails the move up`;
   return { t: tr.t, kind: "tracking", priority: 3, tags: ["eyes"], price: tr.avg, entry: tr.avg, stop: tr.stop, target: tr.target, title: `Tracking your ${tr.t} trade`,
@@ -733,8 +752,8 @@ export function session(d = new Date()) {
 export type Phase = "early" | "pre" | "open" | "post" | "closed";
 export function phaseOf(s: { open: boolean; pre: boolean; early?: boolean; post?: boolean }): Phase { return s.open ? "open" : s.pre ? "pre" : s.post ? "post" : s.early ? "early" : "closed"; }
 // Which minutes the /scan cron does work: early watch every 5 minutes; pre-market and after-hours every minute while he holds
-// anything, pre-market alerts every minute from pmFrom to 8:15, after-hours alerts every 2 minutes to 30 minutes before the end,
-// otherwise every 5 minutes (to notice new positions).
+// a day trade (holding = dayTradeHeld, v14.1), pre-market alerts every minute from pmFrom to 8:15, after-hours alerts every 2 minutes
+// to 30 minutes before the end, otherwise every 5 minutes (to notice new positions).
 export function scanDue(s: { open: boolean; pre: boolean; early?: boolean; post?: boolean; close: number; c: { mins: number } }, o: { earlyWatch: boolean; pmAlerts: boolean; pmFrom: number; ahAlerts: boolean }, holding: boolean): boolean {
   const m = s.c.mins;
   if (s.open) return true;
@@ -743,8 +762,9 @@ export function scanDue(s: { open: boolean; pre: boolean; early?: boolean; post?
   if (s.post) return holding || m % 5 === 0 || (o.ahAlerts && m < s.close + 210 && (m - s.close) % 2 === 0);
   return false;
 }
-// Hourly candles since 4:00 AM ET (3:00 AM CT), for "shares traded since 4 AM ET".
-export function pmHours(mins: number) { return Math.min(Math.max(Math.ceil((mins - 180) / 60), 1), 6); }
+// Hourly candles since 4:00 AM ET (3:00 AM CT), for "shares traded since 4 AM ET", counting the hour in progress: 4 from 6:00 to
+// 6:59, 6 at 8:20. v14.1: v14's ceil() gave 3 at 6:00 sharp and dropped the 3:00 AM CT candle from the open ping.
+export function pmHours(mins: number) { return Math.min(Math.max(Math.floor((mins - 180) / 60) + 1, 1), 6); }
 export function tickOf(p: number) { return p < 1 ? 0.001 : 0.01; }
 const tk = (n: number) => Math.round(n * 1000) / 1000;
 export function tickUp(p: number) { const t = tickOf(p); return tk(Math.ceil(p / t - 1e-6) * t); }
@@ -758,6 +778,11 @@ export function sellLimit(bid: number | null | undefined, p: number) { const b =
 // (AEHL 10:20 Nov 27, graded +3.05R, three minutes after the PDC sale) got "Paper ... $50".
 export type Acct = { value?: number | null; bp?: number | null };
 export function isPaper(a: Acct | null | undefined) { return (a?.value ?? a?.bp ?? 0) < 10; }
+// v14.1: every stored account read carries the held set it was made with, so freshAcct reuses a read under 60 seconds old.
+export function heldKey(held: Iterable<string>) { return [...new Set(held)].sort().join(","); }
+export function acctFresh(a: (Acct & { at?: number; held?: string }) | null | undefined, held: Iterable<string>, now: number) { return !!a && now - (a.at ?? 0) <= 60000 && a.held === heldKey(held); }
+// v14.1: his account number (ledger.kv 'rh_account') is masked out of anything logged or returned.
+export function redact(s: string, secret: string) { return secret ? s.split(secret).join("[account]") : s; }
 export type Tied = { t: string; p: number | null; avg: number | null };
 export function cashLine(z: Tied) {
   const chg = z.p && z.avg ? (z.p / z.avg - 1) * 100 : null;
@@ -806,17 +831,28 @@ export function xhPlanText(pl: XhPlan, close = 900, mult = 0.5) {
   const when = pl.phase === "pre" ? "before 8:30 AM" : `after ${clock(close)}`;
   const half = Math.abs(mult - 0.5) < 1e-9 ? "half your normal risk" : `${Math.round(mult * 100)}% of your normal risk`;
   const usd = (v: number) => money(v, Math.abs(v) < 10 ? 2 : 0);
-  const size = pl.shares >= 1 ? `${pl.shares} shares (${usd(pl.dollars)}) at ${half}${pl.short ? ", capped by your buying power" : ""}: you'd lose about ${usd(pl.riskUsd)} if the stop hits.` : "Your buying power can't cover a share right now.";
+  // v14.1: a 0-share plan says why: buying power, or half-risk sizing under one share (that case used to blame buying power too).
+  const size = pl.shares >= 1 ? `${pl.shares} shares (${usd(pl.dollars)}) at ${half}${pl.short ? ", capped by your buying power" : ""}: you'd lose about ${usd(pl.riskUsd)} if the stop hits.`
+    : pl.short ? "Your buying power can't cover a share right now." : `Sizing at ${half} allows less than one share here (the stop is ${px(pl.entry - pl.stop)} a share away), so there's no trade at your size.`;
   return `Plan (limit orders only): buy with a limit at ${px(pl.entry)}, no higher. Stop ${px(pl.stop)}: Robinhood won't run a stop order ${when}, so my SELL ping is your stop. ${size}${pl.tied ? " " + cashLine(pl.tied) : ""}${pl.paper ? " Paper trade only: your account is under $10." : ""}`;
 }
 // Saved with the day's armed setups so a fill picks up the plan's levels through planFor() (and counts toward maxBuysPerDay as usual).
 export function xhArmed(pl: XhPlan, now: number): Armed {
   return { t: pl.t, kind: "limit", entry: pl.entry, stop: pl.stop, target: pl.target, at: now, state: "triggered", paper: pl.paper, mode: "xh", risk: pl.riskUsd, dollars: pl.dollars, shares: pl.shares };
 }
+// v14.1: a plan under one share is never armed (the ping still goes out and says why).
+export function xhArmable(pl: XhPlan | null | undefined): pl is XhPlan { return !!pl && pl.shares >= 1; }
 const pctTxt = (c: number | null | undefined) => ((c || 0) * 100).toFixed(0);
 function newsTxt(x: Watch, none: string) {
   const news = x.catalyst ? ` News: ${x.catalyst}${x.catalystSrc ? ` (${x.catalystSrc}${x.catalystAge !== null && x.catalystAge !== undefined ? ", " + ago(x.catalystAge) : ""})` : ""}.` : x.newsChecked ? none : "";
   return news + (x.dilution ? ` Share-offering news: ${x.dilution}.` : "");
+}
+// ledger.seen keys that make the pre-market pings one-shot. v14.1: the open ping marks every ticker it lists as alerted (v14 marked
+// only the top one, and only with a plan, so the 6:01 run alerted the rest again); the caller writes them after the pings go out.
+export type Mark = [string, unknown];
+export function pmKey(date: string, t: string) { return `${date}:${t}:pm_runner`; }
+export function pmOpenMarks(date: string, list: Watch[]): Mark[] {
+  return [[`${date}:pm:open`, { n: list.length, t: list.map((x) => x.t) }], ...list.map((x): Mark => [pmKey(date, x.t), { p: x.p, chg: x.chg, open: true }])];
 }
 // The PRE-MARKET OPEN ping (first run at or after 6:00 AM CT): up to 5 movers by the premarketPick ranking, and the top one's plan.
 export function pmOpenPing(list: Watch[], plan: XhPlan | null, planTxt: string | null): Ping | null {

@@ -638,7 +638,7 @@ Deno.test("session v14: early 3-6 AM, pre-market from 6:00, after-hours to 7:00 
   // CDT (UTC-5): 3:00 AM CT is 08:00 UTC and 7:00 PM CT is 00:00 UTC
   assertEquals(at("2027-06-01T08:00:00Z"), "early");
   assertEquals(at("2027-06-02T00:00:00Z"), "closed");
-  assertEquals([pmHours(180), pmHours(360), pmHours(365), pmHours(500)], [1, 3, 4, 6]);
+  assertEquals([pmHours(180), pmHours(360), pmHours(365), pmHours(500)], [1, 4, 4, 6]); // v14.1: 6:00 sharp counts the 3:00 AM CT candle too (was 3)
 });
 
 Deno.test("scanDue v14: early every 5 minutes, pre/post every minute while holding, alerts on their cadence", () => {
@@ -815,4 +815,121 @@ Deno.test("pre-market trade: the first regular-session run says to place a real 
   assertEquals(dayTradeSignals(tr, row({ p: 4.3 }), 511, 900, { phase: "open", postEnd: 1140 }), [], "once");
   const reg = newTrade({ t: "POM", qty: 32, today: 32, avg: 4.34 }, row({ atr: 0.1 }), { stop: 4.1, target: 5.06, mode: "xh" })!;
   assertEquals(dayTradeSignals(reg, row({ p: 4.3 }), 600, 900, { phase: "open" }), [], "a regular-session trade never gets it");
+});
+
+// ---------- v14.1 hotfix (Nov 29 review): one-shot pings, stale plans, the 6:00 candle count, zero-share plans, swing holdings, tied cash ----------
+import { acctFresh, armOf, dayTradeHeld, hasDayPlan, heldKey, pmKey, pmOpenMarks, redact, xhArmable, PLAN_MAX_GAP } from "../scanner/logic.ts";
+
+Deno.test("v14.1 pmHours: 6:00 sharp counts the 3:00 AM CT (4 AM ET) candle like 6:01-6:59; 7:00 adds one", () => {
+  assertEquals([pmHours(360), pmHours(361), pmHours(419), pmHours(420)], [4, 4, 4, 5]);
+  assertEquals([pmHours(180), pmHours(239), pmHours(240), pmHours(355)], [1, 1, 2, 3], "early watch");
+  assertEquals([pmHours(500), pmHours(509), pmHours(900)], [6, 6, 6], "8:20 keeps the six-candle list; capped at 6");
+  assertEquals(pmHours(100), 1, "never under one candle");
+});
+
+Deno.test("v14.1 stale plans: in regular hours a pre-market plan is ignored, and a plan 20%+ from the fill gets fresh levels", () => {
+  const t605 = Date.UTC(2026, 10, 30, 12, 5), t835 = Date.UTC(2026, 10, 30, 14, 35);
+  const xh: Armed = { t: "POM", kind: "limit", entry: 4, stop: 3.6, target: 5.2, at: t605, state: "triggered", paper: false, mode: "xh", risk: 7.2, dollars: 72, shares: 18 };
+  // 10:00 AM: a $9 buy must not inherit the 6:05 plan's $3.60 stop (a 60% risk)
+  const late = planFor([xh], "POM", null, { open: true, fill: 9 });
+  assertEquals([late.plan, late.re], [null, false]);
+  const tr = newTrade({ t: "POM", qty: 5, today: 5, avg: 9 }, row({ atr: 0.1 }), late.plan, RUNNER_EXIT, { mode: late.mode, re: late.re })!;
+  assertEquals([tr.src, tr.stop], ["auto", 8.8], "fresh levels: 2 ATR under the fill");
+  assertEquals(planFor([xh], "POM", null, { open: true, fill: 4.02 }).plan, null, "regular hours drop the extended-hours plan even near its entry");
+  // pre-market fills still use it, unless he chased 20%+ past the plan
+  assertEquals(planFor([xh], "POM", null, { open: false, fill: 3.98 }).plan, { stop: 3.6, target: 5.2, mode: "xh" });
+  const chased = planFor([xh], "POM", null, { open: false, fill: 5.1 });
+  assertEquals([chased.plan, chased.mode], [null, "xh"], "27% past the plan: fresh levels, still managed as a runner");
+  // the 8:35 morning plan arms despite the pre-market plan, and a regular-hours fill picks it up
+  assert(!hasDayPlan([xh], "POM"), "a pre-market plan alone doesn't block the morning plan");
+  const std: Armed = { t: "POM", kind: "breakout", entry: 4.6, stop: 4.3, target: 5.2, at: t835, state: "armed", paper: false, mode: "std" };
+  assert(hasDayPlan([xh, std], "POM") && !hasDayPlan([std], "XYZ"));
+  assertEquals(planFor([xh, std], "POM", null, { open: true, fill: 4.65 }).plan, { stop: 4.3, target: 5.2, mode: "std" });
+  assertEquals(planFor([std, xh], "POM", null, { open: true, fill: 4.65 }).plan, { stop: 4.3, target: 5.2, mode: "std" }, "a later extended-hours plan is skipped too");
+  // any plan 20%+ from the fill (a $5 runner pullback, a $6.50 buy): fresh levels; within 20% it holds
+  const pb: Armed = { t: "RUN", kind: "pullback", entry: 5, stop: 4.6, target: 6.2, at: t835, state: "triggered", paper: false, mode: "runner" };
+  assertEquals(planFor([pb], "RUN", null, { open: true, fill: 6.5 }), { plan: null, mode: "runner", re: false });
+  assertEquals(planFor([pb], "RUN", null, { open: true, fill: 5.4 }).plan?.stop, 4.6);
+  assertEquals(PLAN_MAX_GAP, 0.2);
+  assertEquals(planFor([xh], "POM").plan, { stop: 3.6, target: 5.2, mode: "xh" }, "calls without a fill are unchanged");
+});
+
+Deno.test("v14.1 zero-share plans: never armed, and the ping says half-risk sizing allows less than one share", () => {
+  // a $100 account risks $2.50 at half risk; a $20 stock with a 15% stop risks $3 a share
+  const z = xhPlan(row({ t: "BIG", p: 20, low15: 17 }), "pre", { value: 100, bp: 100 }, null, DEFAULT_RISK, 0.5)!;
+  assertEquals([z.shares, z.short, z.entry, z.stop], [0, false, 20, 17]);
+  const txt = xhPlanText(z, 900, 0.5);
+  assert(txt.includes("Sizing at half your normal risk allows less than one share here (the stop is $3.00 a share away), so there's no trade at your size."), txt);
+  assert(!txt.includes("buying power"), txt);
+  assertEquals(xhArmable(z), false, "a 0-share plan is not armed");
+  // buying power really can't cover a share: that wording stays
+  const b = xhPlan(row({ t: "TEN", p: 10, low15: 9.5 }), "pre", { value: 316, bp: 5 }, null, DEFAULT_RISK, 0.5)!;
+  assertEquals([b.shares, b.short], [0, true]);
+  assert(xhPlanText(b, 900, 0.5).includes("Your buying power can't cover a share right now."));
+  assertEquals(xhArmable(b), false);
+  const ok = xhPlan(row({ t: "POM", p: 4.331, low15: 4.10 }), "pre", { value: 316, bp: 300 }, null, DEFAULT_RISK, 0.5)!;
+  assertEquals([xhArmable(ok), xhArmable(null)], [true, false]);
+});
+
+Deno.test("v14.1 TRIGGERED: a breakout sized with tied-up cash repeats the sell-first line", () => {
+  const now = Date.UTC(2026, 10, 30, 16, 20);
+  const s = setup(row({ t: "AEHL", p: 10.95, vwap: 10.4, hi: 11.0, lo: 9.8, atr: 0.15, rv: 3.2, chg: 0.12, spr: 0.01 }), 2, 16.45)!;
+  const z = sizeFor(s, { value: 316, bp: 16.45 }, { t: "PDC", p: 0.9, avg: 0.71 });
+  const a = armOf(z.s, z.paper, now);
+  assertEquals([a.kind, a.state, a.tied?.t, a.shares], ["breakout", "armed", "PDC", z.s.shares]);
+  const w = armedSignals({ ...a }, row({ t: "AEHL", p: a.entry + 0.05 }), now + 60000, 2, { held: new Set(["PDC"]), tiedP: 0.95 });
+  assertEquals(w.map((x) => x.kind), ["triggered"]);
+  assert(w[0].body.includes("Your cash is in PDC (now $0.950, +33.8% from your entry): sell PDC first if you'd rather have this one."), w[0].body);
+  const noQuote = armedSignals({ ...a }, row({ t: "AEHL", p: a.entry + 0.05 }), now + 60000, 2, { held: new Set(["PDC"]) });
+  assert(noQuote[0].body.endsWith("Your cash is in PDC: sell PDC first if you'd rather have this one."), "no stale price without a quote: " + noQuote[0].body);
+  const sold = armedSignals({ ...a }, row({ t: "AEHL", p: a.entry + 0.05 }), now + 60000, 2, { held: new Set(["NVDA"]) });
+  assert(!sold[0].body.includes("Your cash is in"), "PDC already sold: no line");
+  // a setup buying power covers keeps the old record and the old ping
+  const n = sizeFor(s, { value: 316, bp: 316 }, null);
+  assertEquals(armOf(n.s, false, now), { t: "AEHL", kind: "breakout", entry: n.s.entry, stop: n.s.stop, target: n.s.target, at: now, state: "armed", paper: false, mode: "std", risk: n.s.riskUsd, dollars: n.s.dollars, shares: n.s.shares });
+  assert(!armedSignals(armOf(n.s, false, now), row({ t: "AEHL", p: n.s.entry + 0.05 }), now + 60000, 2)[0].body.includes("Your cash is in"));
+  assertEquals(armOf({ ...z.s }, true, now).tied, undefined, "paper pings never carry the line");
+});
+
+Deno.test("v14.1 pre-market and after-hours run every minute only for day trades; swing holdings (NVDA) every 5 minutes", () => {
+  const nvda: Pos = { t: "NVDA", qty: 2, today: 0, avg: 180 }, pom: Pos = { t: "POM", qty: 32, today: 32, avg: 4.34 };
+  assertEquals([dayTradeHeld([nvda]), dayTradeHeld([nvda, pom]), dayTradeHeld([{ ...pom, qty: 0, today: 0 }])], [false, true, false]);
+  assertEquals(dayTradeHeld([{ t: "ANTU", qty: 5, today: 5, avg: 10 }]), false, "no calls on ANTU");
+  assertEquals(dayTradeHeld([nvda], { NVDA: { xh: "post" } }), true, "a trade opened in extended hours still counts");
+  assertEquals(dayTradeHeld([nvda], { NVDA: {} }), false);
+  const o = { earlyWatch: true, pmAlerts: true, pmFrom: 360, ahAlerts: true };
+  const at816 = session(new Date("2026-11-30T14:16:00Z")), at303 = session(new Date("2026-11-30T21:03:00Z"));
+  assertEquals([scanDue(at816, o, dayTradeHeld([nvda])), scanDue(at816, o, dayTradeHeld([nvda, pom]))], [false, true]);
+  assertEquals([scanDue(at303, o, dayTradeHeld([nvda])), scanDue(at303, o, dayTradeHeld([pom]))], [false, true]);
+});
+
+Deno.test("v14.1 the PRE-MARKET OPEN ping marks every listed ticker, so 6:01 doesn't alert them again", () => {
+  const mk = (t: string, chg: number) => row({ t, p: 3, chg, pmVol: 1e6, float: 10e6, avgVol: 1e6 });
+  const rows = [mk("AAA", 0.9), mk("BBB", 0.8), mk("CCC", 0.7), mk("DDD", 0.6), mk("EEE", 0.5), mk("FFF", 0.35)];
+  const list = premarketPick(rows, 8, 500000).slice(0, 5);
+  assertEquals(list.map((x) => x.t), ["AAA", "BBB", "CCC", "DDD", "EEE"]);
+  const marks = pmOpenMarks("2026-11-30", list);
+  assertEquals(marks[0], ["2026-11-30:pm:open", { n: 5, t: ["AAA", "BBB", "CCC", "DDD", "EEE"] }]);
+  const keys = new Set(marks.map((m) => m[0]));
+  for (const x of list) assert(keys.has(pmKey("2026-11-30", x.t)), "marked: " + x.t);
+  // 6:01: the alert pick skips everything the open ping already listed (v14 only marked the top one, and only with a plan)
+  assertEquals(pmAlertPick(rows, 0.3, 2_000_000).filter((x) => !keys.has(pmKey("2026-11-30", x.t))).map((x) => x.t), ["FFF"]);
+  assertEquals(pmOpenMarks("2026-11-30", []), [["2026-11-30:pm:open", { n: 0, t: [] }]], "nothing listed: the open ping is still done for the day");
+  assertEquals(pmKey("2026-11-30", "POM"), "2026-11-30:POM:pm_runner");
+});
+
+Deno.test("v14.1 the run's account read carries the held set, so the first fresh-account check reuses it", () => {
+  const t0 = Date.UTC(2026, 10, 30, 15, 0), held = new Set(["PDC", "NVDA"]);
+  assertEquals(heldKey(held), "NVDA,PDC");
+  const rec = { at: t0, value: 316, bp: 16.45, held: heldKey(held) };
+  assertEquals([acctFresh(rec, held, t0 + 30000), acctFresh(rec, held, t0 + 61000)], [true, false], "fresh for 60 seconds");
+  assertEquals(acctFresh({ at: t0, value: 316, bp: 16.45 }, held, t0 + 1000), false, "v14's run read had no held field: never fresh");
+  assertEquals(acctFresh(rec, new Set(["NVDA"]), t0 + 1000), false, "the held set changed (PDC sold): read again");
+  assertEquals(acctFresh(null, held, t0), false);
+});
+
+Deno.test("v14.1 the account number is masked out of logs and responses", () => {
+  assertEquals(redact("get_portfolio: account 123456789 not found", "123456789"), "get_portfolio: account [account] not found");
+  assertEquals(redact("x 123456789 y 123456789", "123456789"), "x [account] y [account]");
+  assertEquals(redact("nothing here", ""), "nothing here", "no number loaded: unchanged");
 });
