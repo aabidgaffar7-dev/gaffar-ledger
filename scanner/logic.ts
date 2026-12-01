@@ -3,9 +3,9 @@
 export const HOLIDAYS = ["2026-11-26", "2026-12-25", "2027-01-01", "2027-01-18", "2027-02-15", "2027-03-26", "2027-05-31", "2027-06-18", "2027-07-05", "2027-09-06", "2027-11-25", "2027-12-24"];
 export const EARLY = ["2026-11-27", "2026-12-24", "2027-11-26"];
 // Claude is made by Anthropic, so the desk makes no calls and sends no alerts on ANT.
-export const NO_CALLS = new Set(["ANT", "ANTU"]);
+export const NO_CALLS = new Set(["ANT", "ANTU", "ANTC", "ANTO", "AIL"]); // v15: the 2x Anthropic funds (Lab Nov 30)
 // Lab v13: ANTU (a 2x ANT fund) and any company or fund whose name mentions Anthropic get no calls either.
-export function noCall(t: string, name?: string | null) { return NO_CALLS.has(t) || /\banthropic\b/i.test(name || ""); }
+export function noCall(t: string, name?: string | null) { return NO_CALLS.has(t) || /\banthropic\b/i.test(name || "") || /\bANT\b/.test(name || ""); /* v15: "2X ANT Long" funds too */ }
 // Leveraged ETFs he approved for same-day trades on strong market-direction days, with the index fund that sets the direction.
 export const ETFS: Record<string, { dir: 1 | -1; base: string; label: string }> = {
   TQQQ: { dir: 1, base: "QQQ", label: "3x the Nasdaq-100" },
@@ -72,6 +72,7 @@ export const RUNNERS = runnersScan();
 const PM_VOL = 'volume(candleCount=6, candlePeriod="1h", session="all")';
 // The 15-minute low across all sessions (confirmed with preview_scan Nov 29: the minimum of the last three 5-minute candles).
 export const LOW15 = 'low(candleCount=3, candlePeriod="5m", session="all")';
+export const HI15 = 'high(candleCount=3, candlePeriod="5m", session="all")'; // v15 (Lab Nov 30): the stale-price guard
 // v14: hours = hourly candles since 4:00 AM ET (pmHours); 6 keeps the 8:20 list exactly as before.
 export function premarketScan(minPrice = 0.5, hours = 6) {
   const h = Math.min(Math.max(Math.round(hours), 1), 12), vol = h === 6 ? PM_VOL : `volume(candleCount=${h}, candlePeriod="1h", session="all")`;
@@ -85,6 +86,7 @@ export function premarketScan(minPrice = 0.5, hours = 6) {
     columns: [
       { display_name: "PM high", expression: `high(candleCount=${h}, candlePeriod="1h", session="all")` },
       { display_name: "Low 15m", expression: LOW15 },
+      { display_name: "High 15m", expression: HI15 },
       { display_name: "Avg day volume", expression: AVGV },
       { display_name: "Float", expression: "fundamental.sharesFloat" },
       { display_name: "Spread $", expression: "quote.spread" },
@@ -103,12 +105,12 @@ export function watchScan(symbols: string[]) {
   };
 }
 
-export type Row = { t: string; name: string; p: number | null; chg: number | null; rv: number | null; vwap: number | null; hi: number | null; lo: number | null; spr: number | null; atr: number | null; pl: number | null; float?: number | null; status?: string | null; haltEnd?: number | null; vol?: number | null; pmHi?: number | null; pmVol?: number | null; avgVol?: number | null; vol15?: number | null; low15?: number | null; bid?: number | null; ahChg?: number | null; ahVol?: number | null };
+export type Row = { t: string; name: string; p: number | null; chg: number | null; rv: number | null; vwap: number | null; hi: number | null; lo: number | null; spr: number | null; atr: number | null; pl: number | null; float?: number | null; status?: string | null; haltEnd?: number | null; vol?: number | null; pmHi?: number | null; pmVol?: number | null; avgVol?: number | null; vol15?: number | null; low15?: number | null; bid?: number | null; ahChg?: number | null; ahVol?: number | null; high15?: number | null };
 export function num(v: unknown): number | null { if (v === null || v === undefined || v === "") return null; const n = parseFloat(String(v)); return isFinite(n) ? n : null; }
 export function toRow(r: any): Row {
   const c = (r && r.columns) || {};
   return { t: String(r?.ticker || c.Symbol || "").toUpperCase(), name: c.Name || "", p: num(c.Last), chg: num(c["% Change"]), rv: num(c["Rel vol (10d)"]), vwap: num(c.VWAP), hi: num(c.High), lo: num(c.Low), spr: num(c["Spread $"]), atr: num(c["ATR (14, 5m)"]), pl: num(c["Prev low"]),
-    float: num(c.Float), status: c.Status ? String(c.Status) : null, haltEnd: num(c["Halt end"]), vol: num(c.Volume ?? c["Day volume"]), pmHi: num(c["PM high"] ?? c["Pre-market high"]), pmVol: num(c["PM volume"]), avgVol: num(c["Avg day volume"]), vol15: num(c["Vol 15m"]), low15: num(c["Low 15m"]), bid: num(c["Bid Price"] ?? c.Bid), ahChg: num(c["AH chg"]), ahVol: num(c["AH volume"]) };
+    float: num(c.Float), status: c.Status ? String(c.Status) : null, haltEnd: num(c["Halt end"]), vol: num(c.Volume ?? c["Day volume"]), pmHi: num(c["PM high"] ?? c["Pre-market high"]), pmVol: num(c["PM volume"]), avgVol: num(c["Avg day volume"]), vol15: num(c["Vol 15m"]), low15: num(c["Low 15m"]), bid: num(c["Bid Price"] ?? c.Bid), ahChg: num(c["AH chg"]), ahVol: num(c["AH volume"]), ...(c["High 15m"] !== undefined ? { high15: num(c["High 15m"]) } : {}) };
 }
 export function toRows(res: any): Row[] {
   const d = res?.data?.result || res?.result || res?.data || res || {};
@@ -129,7 +131,7 @@ export type Ping = { t: string; kind: string; title: string; body: string; prior
 // capped at his cash (half of it for low-float runners, because a halt can gap the price straight past a stop).
 // On a tight stop the best setups use all of his cash; the stop still caps the loss.
 export type Grade = "A" | "B" | "R";
-export type Mode = "std" | "runner" | "etf" | "xh";
+export type Mode = "std" | "runner" | "etf" | "xh" | "burst";
 export type Risk = { riskPct: number; riskPctA: number; runnerRiskPct: number; maxPosPct: number; runnerMaxPosPct: number; minRisk: number };
 export const DEFAULT_RISK: Risk = { riskPct: 0.05, riskPctA: 0.10, runnerRiskPct: 0.05, maxPosPct: 1, runnerMaxPosPct: 0.5, minRisk: 2 };
 export function sizing(grade: Grade, cash: number, r: Risk = DEFAULT_RISK) {
@@ -255,9 +257,12 @@ export function setupPing(x: Setup, paper: boolean, bp: number): Ping {
 export type Watch = Row & { score: number; pmRv: number | null; pmRot?: number | null; pmDv?: number | null; catalyst?: string | null; catalystSrc?: string | null; catalystAge?: number | null; dilution?: string | null; deal?: string | null; newsChecked?: boolean };
 // Judged by TODAY's pre-market dollar volume and float rotation, not the stock's history: v9's 100K average-volume floor
 // dropped NRSN (normally ~21K shares a day) the morning it traded 18M shares before the open and ran +330%.
+// v15 (Lab Nov 30): an extended-hours price must sit inside the recently traded range (15-minute high +10%, low -10%) when the scan
+// returns it; a stale price from the previous session fails (AEHL at 3:00 PM Nov 30). Burst pings have the same guard as last_mismatch.
+export function freshPrice(x: Row) { return !!x.p && !(x.high15 !== null && x.high15 !== undefined && x.p > x.high15 * 1.1) && !(x.low15 !== null && x.low15 !== undefined && x.p < x.low15 * 0.9); }
 export function premarketPick(rows: Row[], n = 3, minDollarVol = 500000): Watch[] {
   return rows.map((x) => ({ ...x, pmRv: x.pmVol && x.avgVol ? x.pmVol / x.avgVol : null, pmRot: x.pmVol && x.float ? x.pmVol / x.float : null, pmDv: x.pmVol && x.p ? x.pmVol * x.p : null }))
-    .filter((x) => x.p && x.chg !== null && x.chg >= 0.08 && !noCall(x.t, x.name) && !halted(x) && (x.pmDv ?? 0) >= minDollarVol
+    .filter((x) => x.p && x.chg !== null && x.chg >= 0.08 && !noCall(x.t, x.name) && !halted(x) && freshPrice(x) && (x.pmDv ?? 0) >= minDollarVol
       && ((x.pmRv === null && x.pmRot === null) || (x.pmRv ?? 0) >= 0.1 || (x.pmRot ?? 0) >= 0.1))
     .map((x) => ({ ...x, score: Math.min((x.chg || 0) * 100, 100) / 10 + Math.min(Math.max(x.pmRv || 0, x.pmRot || 0), 3) * 2.5 + (x.float && x.float < 20e6 ? 2 : 0) + (x.float && x.float < 5e6 ? 1 : 0)
       + Math.min(Math.max(Math.log10((x.pmDv || 1) / 1e5), 0), 3) }))
@@ -370,39 +375,46 @@ export function holdSignals(p: Pos, x: Row | undefined, prevLow: number | null, 
 export type RunnerExit = { be: number; part: number; keep: number; trailFrom: number; trailAtr: number };
 export const RUNNER_EXIT: RunnerExit = { be: 1, part: 2, keep: 0.5, trailFrom: 1.5, trailAtr: 2.5 };
 const fmtR = (n: number) => String(Math.round(n * 10) / 10);
-export type Trade = { t: string; avg: number; stop: number; target: number; r1: number; be: boolean; tgtHit: boolean; done: boolean; closeWarned: boolean; src: "setup" | "auto"; mode?: Mode; hi?: number; trail?: number; atr?: number; lastTrail?: number; ex?: RunnerExit; re?: boolean; xh?: "pre" | "post"; stopTold?: boolean; postWarned?: boolean };
+export type Trade = { t: string; avg: number; stop: number; target: number; r1: number; be: boolean; tgtHit: boolean; done: boolean; closeWarned: boolean; src: "setup" | "auto"; mode?: Mode; hi?: number; trail?: number; atr?: number; lastTrail?: number; ex?: RunnerExit; re?: boolean; xh?: "pre" | "post"; stopTold?: boolean; postWarned?: boolean; burst?: boolean };
 // opts (Lab v13): a re-entry gets fresh levels from today's volatility but keeps its setup's mode (and a runner's exits).
 export function newTrade(p: Pos, x: Row | undefined, plan: { stop: number; target: number; mode?: Mode } | null, ex?: RunnerExit, opts: { mode?: Mode; re?: boolean } = {}): Trade | null {
   if (!p.avg) return null;
-  // v14: an extended-hours plan (mode "xh") is managed with the runner exits.
-  const avg = p.avg, atr = (x && x.atr) || 0, m0 = plan?.mode || opts.mode || "std", mode: Mode = m0 === "xh" ? "runner" : m0;
+  // v14: an extended-hours plan (mode "xh") is managed with the runner exits. v15: so is a burst plan (mode "burst"), with the
+  // burst exits the caller passes as ex (burstExit: no breakeven before +2R, half at +2R, the rest kept at +0.5R and trailed).
+  const avg = p.avg, atr = (x && x.atr) || 0, m0 = plan?.mode || opts.mode || "std", mode: Mode = m0 === "xh" || m0 === "burst" ? "runner" : m0, bt = m0 === "burst" ? { burst: true } : {};
   if (plan && plan.stop < avg) {
     const r = avg - plan.stop, rx = mode === "runner" && ex ? { ...ex } : undefined;
-    return { t: p.t, avg, stop: plan.stop, target: plan.target > avg + 0.5 * r ? plan.target : rnd(avg + 2 * r), r1: rnd(avg + (rx ? rx.be : 1) * r), be: false, tgtHit: false, done: false, closeWarned: false, src: "setup", mode, hi: avg, trail: plan.stop, atr, lastTrail: plan.stop, ...(rx ? { ex: rx } : {}) };
+    return { t: p.t, avg, stop: plan.stop, target: plan.target > avg + 0.5 * r ? plan.target : rnd(avg + 2 * r), r1: rnd(avg + (rx ? rx.be : 1) * r), be: false, tgtHit: false, done: false, closeWarned: false, src: "setup", mode, hi: avg, trail: plan.stop, atr, lastTrail: plan.stop, ...(rx ? { ex: rx } : {}), ...bt };
   }
   const a = Math.max(atr, avg * 0.002);
   const r = Math.max(2 * a, avg * 0.01), rx = mode === "runner" && ex ? { ...ex } : undefined;
   return { t: p.t, avg, stop: rnd(avg - r), target: rnd(avg + 2 * r), r1: rnd(avg + (rx ? rx.be : 1) * r), be: false, tgtHit: false, done: false, closeWarned: false, src: "auto", mode, hi: avg, trail: rnd(avg - r), atr, lastTrail: rnd(avg - r),
-    ...(rx ? { ex: rx } : {}), ...(opts.re ? { re: true } : {}) };
+    ...(rx ? { ex: rx } : {}), ...(opts.re ? { re: true } : {}), ...bt };
 }
 // Re-entries (Lab v13): a setup armed before an earlier trade on the same ticker closed today is stale. PDC on Nov 27: the re-entry
 // at $0.79 kept the 9:32 setup's $0.65 stop, an 18% risk. A re-entry gets fresh levels instead (newTrade's auto levels).
 // v14.1 (o.open, o.fill): in regular hours an extended-hours plan (mode "xh") is ignored, and in any phase a plan whose entry is more
 // than PLAN_MAX_GAP from his fill is stale: fresh auto levels (a 6:05 AM $4 plan's $3.60 stop on a $9 buy at 10:00 was a 60% risk).
 export const PLAN_MAX_GAP = 0.2;
-export function planFor(armed: Armed[], t: string, closedAt?: number | null, o: { open?: boolean; fill?: number | null } = {}): { plan: { stop: number; target: number; mode?: Mode } | null; mode?: Mode; re: boolean } {
-  const a = armed.filter((z) => z.t === t && !(o.open && z.mode === "xh")).pop();
+// v15 (o.now): a burst plan (a limit "no higher", cancelled after 2 minutes) applies only in the session it was made in and within
+// BURST_PLAN_MINS of the ping, and only to a fill within BURST_PLAN_GAP of its entry; otherwise the fill gets fresh levels.
+export const BURST_PLAN_GAP = 0.05, BURST_PLAN_MINS = 20;
+export function planFor(armed: Armed[], t: string, closedAt?: number | null, o: { open?: boolean; fill?: number | null; now?: number } = {}): { plan: { stop: number; target: number; mode?: Mode } | null; mode?: Mode; re: boolean } {
+  const stale = (z: Armed) => z.mode === "burst" && o.now !== undefined && (o.now - z.at > BURST_PLAN_MINS * 60000 || burstSession(new Date(z.at)) !== burstSession(new Date(o.now)));
+  const a = armed.filter((z) => z.t === t && !(o.open && z.mode === "xh") && !stale(z)).pop();
   if (!a) return { plan: null, re: false };
   if (closedAt && a.at <= closedAt) return { plan: null, mode: a.mode, re: true };
-  if (o.fill && o.fill > 0 && Math.abs(a.entry - o.fill) > PLAN_MAX_GAP * o.fill) return { plan: null, mode: a.mode, re: false };
+  if (o.fill && o.fill > 0 && Math.abs(a.entry - o.fill) > (a.mode === "burst" ? BURST_PLAN_GAP : PLAN_MAX_GAP) * o.fill) return { plan: null, mode: a.mode, re: false };
   return { plan: { stop: a.stop, target: a.target, mode: a.mode }, mode: a.mode, re: false };
 }
-// v14.1: an extended-hours plan doesn't keep the 8:35 morning plan from arming (LAB_NOTES backlog 00).
-export function hasDayPlan(armed: Armed[], t: string) { return armed.some((a) => a.t === t && a.mode !== "xh"); }
+// v14.1: an extended-hours plan doesn't keep the 8:35 morning plan from arming (LAB_NOTES backlog 00); v15: nor does a burst plan.
+export function hasDayPlan(armed: Armed[], t: string) { return armed.some((a) => a.t === t && a.mode !== "xh" && a.mode !== "burst"); }
 export function trackingPing(tr: Trade): Ping {
-  const exit = tr.mode === "runner" ? "No fixed target: the stop trails the move up" : `target ${money(tr.target)}, then the stop trails the move up`;
+  const ex = { ...RUNNER_EXIT, ...(tr.ex || {}) };
+  const exit = tr.burst ? `sell half at ${px(rnd(tr.avg + ex.part * (tr.avg - tr.stop)))} (+${fmtR(ex.part)}R), then the rest's stop moves to +${fmtR(ex.keep)}R and trails the move up`
+    : tr.mode === "runner" ? "No fixed target: the stop trails the move up" : `target ${money(tr.target)}, then the stop trails the move up`;
   return { t: tr.t, kind: "tracking", priority: 3, tags: ["eyes"], price: tr.avg, entry: tr.avg, stop: tr.stop, target: tr.target, title: `Tracking your ${tr.t} trade`,
-    body: `You're in at ${money(tr.avg)}. Stop ${money(tr.stop)}, ${exit}${tr.re ? " (fresh levels for this re-entry, set from today's volatility: the earlier setup's stop no longer fits)" : tr.src === "auto" ? " (levels set from today's volatility)" : " (levels from the setup)"}. I'll ping you when to sell.` };
+    body: `You're in at ${money(tr.avg)}. Stop ${money(tr.stop)}, ${exit}${tr.re ? " (fresh levels for this re-entry, set from today's volatility: the earlier setup's stop no longer fits)" : tr.src === "auto" ? " (levels set from today's volatility)" : tr.burst ? " (levels from the burst ping)" : " (levels from the setup)"}. I'll ping you when to sell.` };
 }
 export function trailLevel(tr: Trade): number {
   const r = Math.max(tr.avg - tr.stop, tr.avg * 0.002), atr = Math.max(tr.atr || 0, tr.avg * 0.002), hi = tr.hi ?? tr.avg, runner = tr.mode === "runner";
@@ -880,14 +892,14 @@ export function ahScan(o: { minPrice: number; maxPrice: number; minChg: number }
       { expression: "fundamental.sharesFloat", predicate: "<=", values: [String(RUNNER_MAX_FLOAT)], display_title: "Float" },
       { expression: "volumePostMarket", predicate: ">=", values: ["50000"], display_title: "AH volume" },
     ],
-    columns: [{ display_name: "Spread $", expression: "quote.spread" }, { display_name: "Low 15m", expression: LOW15 }, ...HALT_COLS],
+    columns: [{ display_name: "Spread $", expression: "quote.spread" }, { display_name: "Low 15m", expression: LOW15 }, { display_name: "High 15m", expression: HI15 }, ...HALT_COLS],
   };
 }
 export type AhOpts = { minPrice: number; maxPrice: number; minChg: number; minDollarVol: number; maxSpread: number; maxSpreadLow: number };
 export function ahAlertPick(rows: Row[], o: AhOpts): Watch[] {
   return rows.map((x) => ({ ...x, pmRv: null, pmDv: x.ahVol && x.p ? x.ahVol * x.p : null, score: x.ahChg ?? 0 }))
     .filter((x) => !!x.p && x.p >= o.minPrice && x.p <= o.maxPrice && (x.ahChg ?? 0) >= o.minChg && (x.pmDv ?? 0) >= o.minDollarVol
-      && x.float !== null && x.float !== undefined && x.float <= RUNNER_MAX_FLOAT && !halted(x) && !noCall(x.t, x.name)
+      && x.float !== null && x.float !== undefined && x.float <= RUNNER_MAX_FLOAT && !halted(x) && !noCall(x.t, x.name) && freshPrice(x)
       && !(x.spr && x.spr > 0 && x.spr / (x.p as number) > 2 * ((x.p as number) < 2 ? o.maxSpreadLow : o.maxSpread)))
     .sort((a, b) => b.score - a.score);
 }
@@ -898,4 +910,265 @@ export function ahAlertPing(x: Watch, close: number, plan: XhPlan | null, planTx
   return { t: x.t, kind: "ah_runner", priority: 4, tags: ["night_with_stars", "rocket"], price: x.p, ...(plan ? { entry: plan.entry, stop: plan.stop, target: plan.target } : {}),
     title: `AFTER-HOURS RUNNER: ${x.t} +${pctTxt(x.ahChg)}% at ${px(x.p)}`,
     body: `${x.t} ${bits.join(", ")}.${newsTxt(x, " No fresh news found: be careful, this may be pure hype.")} ${planTxt} After-hours is thin and fast: a fade can take 30% in minutes.`, extra: { chg: x.chg } };
+}
+
+// ---------- v15 burst detector (Nov 29 2026; spec: ledger.files 'specs/burst-detector.md') ----------
+// "It's moving NOW": a ping within a minute of a runner-universe stock exploding, in any session he can trade. A burst is up burstPct
+// over the last burstWindow 1-minute candles on burstVolX times its normal volume (per candle, the burstBaseCandles before the window),
+// with burstMinDollarVol traded (scanner dollars), still within 30% of the window high, and the last trade within 3% of the candle close
+// (bad prints: POM's 6:02 AM spike to 37.19 on Nov 27). Calibration (5 days x 217 small caps, Nov 20-27): 26 trades, 54% winners,
+// +11.7R, positive 4 of 5 days. The edge is speed: a limit anchored to the signal candle kept +11.7R where a market buy a minute late
+// kept +3.4R, so the ping leads with the limit (+1% regular hours, +2% pre-market and after-hours) and he must not chase.
+export type BurstSess = "pre" | "reg" | "post";
+export type BurstCfg = { burst: boolean; burstWindow: number; burstPct: number; burstVolX: number; burstBaseCandles: number; burstMinDollarVol: number; burstScanPct: number;
+  burstScanDollarVol: number; burstMinPrice: number; burstMaxPrice: number; burstMaxFloat: number; burstNearHigh: number; burstMaxPct: number; burstLastTol: number;
+  burstMaxSpread: number; burstMax: number; burstGapMin: number; burstRealertPct: number; burstNoEntryMins: number; burstPostNoEntryMins: number; burstPre: boolean;
+  burstPost: boolean; burstFillMins: number; burstStopMin: number; burstStopMax: number; burstPartR: number; burstKeepR: number; burstTrailAtr: number;
+  burstLimitReg: number; burstLimitExt: number; burstPerTick: number; burstHaltMins: number; burstPingPre: boolean; burstPingPost: boolean };
+export const BURST_DEFAULTS: BurstCfg = { burst: true, burstWindow: 5, burstPct: 0.15, burstVolX: 10, burstBaseCandles: 30, burstMinDollarVol: 750_000, burstScanPct: 0.10,
+  burstScanDollarVol: 300_000, burstMinPrice: 0.5, burstMaxPrice: 30, burstMaxFloat: RUNNER_MAX_FLOAT, burstNearHigh: 0.7, burstMaxPct: 2.0, burstLastTol: 0.03,
+  burstMaxSpread: 0.02, burstMax: 8, burstGapMin: 30, burstRealertPct: 0.10, burstNoEntryMins: 20, burstPostNoEntryMins: 30, burstPre: true,
+  burstPost: true, burstFillMins: 2, burstStopMin: 0.05, burstStopMax: 0.15, burstPartR: 2, burstKeepR: 0.5, burstTrailAtr: 2,
+  burstLimitReg: 0.01, burstLimitExt: 0.02, burstPerTick: 3, burstHaltMins: 3, burstPingPre: false, burstPingPost: false };
+// The burst keys of the merged config (ledger.kv 'config' over CFG_DEFAULTS); a value of the wrong type keeps the default.
+export function burstCfgOf(cfg: Record<string, unknown> = {}): BurstCfg {
+  const o: Record<string, unknown> = { ...BURST_DEFAULTS };
+  for (const k of Object.keys(BURST_DEFAULTS)) {
+    const v = cfg[k], d = (BURST_DEFAULTS as Record<string, unknown>)[k];
+    if (typeof d === "boolean") { if (typeof v === "boolean") o[k] = v; } else { const n = num(v); if (n !== null) o[k] = n; }
+  }
+  return o as BurstCfg;
+}
+export function burstSessOf(s: { open: boolean; pre: boolean; post?: boolean }): BurstSess | null { return s.pre ? "pre" : s.open ? "reg" : s.post ? "post" : null; }
+// Pre-market 6:00-8:30, regular 8:30 to the close, after-hours to 7:00 PM (4:00 PM on early-close days); null when closed.
+export function burstSession(d = new Date()): BurstSess | null { return burstSessOf(session(d)); }
+// Cadence (keeps Robinhood calls modest): every 15 s 8:30-9:00, every 30 s to 10:30, then every 60 s, and every 60 s in pre-market and
+// after-hours. burstDue allows 3 s of timer jitter.
+export function burstEvery(mins: number) { return mins >= 510 && mins < 540 ? 15 : mins >= 540 && mins < 630 ? 30 : 60; }
+export function burstDue(mins: number, lastAt: number | null | undefined, now: number) { return now - (lastAt ?? 0) >= burstEvery(mins) * 1000 - 3000; }
+// Whether the burst scan runs at this minute: on, a session he can trade, and after-hours only until its last burstPostNoEntryMins.
+export function burstOn(o: BurstCfg, sess: BurstSess | null, mins: number, close: number) {
+  if (!o.burst || !sess) return false;
+  if (sess === "pre") return o.burstPre;
+  if (sess === "post") return o.burstPost && mins < close + 240 - o.burstPostNoEntryMins;
+  return true;
+}
+const cdl = (f: string, n: number) => `${f}(candleCount=${n}, candlePeriod="1m", session="all")`;
+// One preview_scan per burst tick: a looser pre-filter (up burstScanPct in the window on burstScanDollarVol) so near-misses get logged;
+// the exact rule runs in burstCheck. band replaces the Last filter when a cut-off result is split. Column names stay c1/c6/hi6/lo6/v5/v35
+// whatever the window: c6 is the close at the window's start, v35 the window plus the baseline candles.
+export function burstScan(o: BurstCfg = BURST_DEFAULTS, band?: [number, number]) {
+  const w = Math.max(1, Math.round(o.burstWindow)), k = Math.max(1, Math.round(o.burstBaseCandles));
+  return {
+    filters: [
+      { filter_type: "FILTER_TYPE_INSTRUMENT_TYPE", predicate: "=", values: ["STOCK"] },
+      { filter_type: "FILTER_TYPE_LAST", predicate: "BETWEEN", values: (band || [o.burstMinPrice, o.burstMaxPrice]).map(String) },
+      { expression: `${cdl("close", 1)} >= ${(1 + o.burstScanPct).toFixed(4).replace(/0{1,2}$/, "")} * ${cdl("close", w + 1)}`, predicate: "=", values: ["True"], display_title: `Up ${Math.round(o.burstScanPct * 100)}%+ in ${w}m` },
+      { expression: cdl("turnover", w), predicate: ">=", values: [String(o.burstScanDollarVol)], display_title: `$ traded ${w}m` },
+    ],
+    columns: [
+      { display_name: "c1", expression: cdl("close", 1) },
+      { display_name: "c6", expression: cdl("close", w + 1) },
+      { display_name: "hi6", expression: cdl("high", w + 1) },
+      { display_name: "lo6", expression: cdl("low", w + 1) },
+      { display_name: "v5", expression: cdl("volume", w) },
+      { display_name: "v35", expression: cdl("volume", w + k) },
+      { display_name: "Float", expression: "fundamental.sharesFloat" },
+      { display_name: "Spread $", expression: "quote.spread" },
+      { display_name: "ATR (14, 5m)", expression: 'atr(candleCount=14, candlePeriod="5m")' },
+      ...HALT_COLS,
+    ],
+  };
+}
+export type BurstRow = Row & { c1: number | null; c6: number | null; hi6: number | null; lo6: number | null; v5: number | null; v35: number | null; dollars5: number | null };
+export function toBurstRow(r: any): BurstRow {
+  const c = (r && r.columns) || {}, dk = Object.keys(c).find((k) => /^\$ traded/i.test(k));
+  return { ...toRow(r), c1: num(c.c1), c6: num(c.c6), hi6: num(c.hi6), lo6: num(c.lo6), v5: num(c.v5), v35: num(c.v35), dollars5: dk ? num(c[dk]) : null };
+}
+function scanResult(res: any) { return res?.data?.result || res?.result || res?.data || res || {}; }
+export function toBurstRows(res: any): BurstRow[] { const d = scanResult(res); return (Array.isArray(d.results) ? d.results : []).map(toBurstRow).filter((x: BurstRow) => x.t); }
+export function scanTotal(res: any): number | null { return num(scanResult(res).total_items); }
+// The scan returns at most 200 rows sorted by Last, highest first: when cut, re-run the band from its bottom up to the lowest Last returned
+// (the cheapest names, the usual runners, are the ones a cut drops). uniqRows merges the pages, first copy wins.
+export function burstSplit(rows: Row[], total: number | null, band: [number, number]): [number, number] | null {
+  if (!(rows.length >= 200 || (total ?? 0) > 200)) return null;
+  const lo = Math.min(...rows.map((x) => x.p ?? Infinity));
+  return isFinite(lo) && lo > band[0] ? [band[0], lo] : null;
+}
+export function uniqRows<T extends { t: string }>(lists: T[][]): T[] { const m = new Map<string, T>(); for (const l of lists) for (const x of l) if (!m.has(x.t)) m.set(x.t, x); return [...m.values()]; }
+// haltEndTime is a timestamp (0 when there was no halt): seconds, milliseconds or finer, returned in milliseconds.
+export function haltMs(v: number | null | undefined): number | null {
+  if (!v || !(v > 0)) return null;
+  let x = v;
+  while (x > 1e13) x /= 1000;
+  return x > 1e11 ? x : x > 1e9 ? x * 1000 : null;
+}
+export type BurstCheck = { ok: boolean; why: string; pct: number | null; volX: number | null; dollars: number | null; base: number | null };
+// The burst rule; why = the first failing rule ("" when it qualifies). A volume baseline of 0 counts as passing (a stock waking up: volX 999).
+export function burstCheck(x: BurstRow, o: BurstCfg, sess: BurstSess | null, mins: number, close: number, now: number): BurstCheck {
+  const c1 = x.c1, c6 = x.c6, w = Math.max(1, Math.round(o.burstWindow)), k = Math.max(1, Math.round(o.burstBaseCandles));
+  const pct = c1 && c6 ? c1 / c6 - 1 : null;
+  const prior = x.v5 !== null && x.v35 !== null ? Math.max(0, x.v35 - x.v5) / k : null;
+  const volX = prior === null || x.v5 === null ? null : prior > 0 ? x.v5 / (w * prior) : x.v5 > 0 ? 999 : 0;
+  const he = haltMs(x.haltEnd);
+  const res = (why: string): BurstCheck => ({ ok: !why, why, pct, volX, dollars: x.dollars5, base: x.lo6 });
+  if (noCall(x.t, x.name)) return res("nocall");
+  if (!sess || (sess === "pre" && !o.burstPre) || (sess === "post" && !o.burstPost)) return res("session");
+  if ((sess === "reg" && mins >= close - o.burstNoEntryMins) || (sess === "post" && mins >= close + 240 - o.burstPostNoEntryMins)) return res("late");
+  if (halted(x) || (he !== null && now - he < o.burstHaltMins * 60000)) return res("halt"); // a resumption gap is not a burst
+  if (!c1 || !c6 || x.hi6 === null || x.v5 === null || x.v35 === null) return res("no_data");
+  if (pct === null || pct < o.burstPct) return res("pct");
+  if (pct > o.burstMaxPct) return res("bad_print");
+  if (volX === null || volX < o.burstVolX) return res("volx");
+  if ((x.dollars5 ?? 0) < o.burstMinDollarVol) return res("dollars");
+  if (c1 < o.burstMinPrice || c1 > o.burstMaxPrice) return res("price");
+  if (x.float === null || x.float === undefined || x.float > o.burstMaxFloat) return res("float");
+  if (c1 < o.burstNearHigh * x.hi6) return res("fading");
+  if (x.p === null || Math.abs(x.p - c1) / c1 > o.burstLastTol) return res("last_mismatch");
+  if (x.chg === null) return res("no_prev"); // no prior close: an IPO or new listing
+  return res("");
+}
+// Ping-time gates on a qualifying burst: a regular-session burst waits for his 8:35 first-entry rule (logged, then pinged from 8:35 if it
+// still qualifies), and nothing goes out after the daily loss limit or once his entries reach maxBuysPerDay. Pre-market and after-hours
+// bursts are log-only unless burstPingPre / burstPingPost: on the Nov 30 out-of-sample day all 5 extended-hours trades lost money but
+// one (-3.7R), and with the backtest the extended-hours bursts total 12 trades, -2.4R (regular hours: 19, +10.3R). Two early losses
+// would also have tripped his 2-loss daily stop at 7:46 AM and silenced every regular-session setup. The Lab turns them on from graded logs.
+export function burstGate(sess: BurstSess, mins: number, day: { stopped?: boolean; entries?: number }, maxBuys: number, o: BurstCfg = BURST_DEFAULTS): string | null {
+  if ((sess === "pre" && !o.burstPingPre) || (sess === "post" && !o.burstPingPost)) return "log_only";
+  if (sess === "reg" && mins < 515) return "before_835";
+  if (day.stopped) return "daily_stop";
+  if ((day.entries ?? 0) >= maxBuys) return "max_buys";
+  return null;
+}
+export type BurstMark = { at: number; p: number };
+export type BurstDay = { trades?: Record<string, unknown>; armed?: Armed[]; bursts?: Record<string, BurstMark>; burstN?: number; burstLog?: Record<string, BurstMark> };
+// One ping per burst: the same ticker again only after burstGapMin and burstRealertPct above the last burst ping; never on an open
+// trade, a holding, or a ticker that got a setup or plan ping within burstGapMin; at most burstMax burst pings a day.
+export function burstDedupe(day: BurstDay, t: string, now: number, p: number, o: BurstCfg, held: Set<string> = new Set()): { ok: boolean; why: string } {
+  const gap = o.burstGapMin * 60000;
+  if (day.trades && day.trades[t]) return { ok: false, why: "open_trade" };
+  if (held.has(t)) return { ok: false, why: "held" };
+  if ((day.armed || []).some((a) => a.t === t && a.mode !== "burst" && now - a.at < gap)) return { ok: false, why: "recent_ping" };
+  const b = day.bursts?.[t];
+  if (b && now - b.at < gap) return { ok: false, why: "gap" };
+  if (b && p < (1 + o.burstRealertPct) * b.p) return { ok: false, why: "not_higher" };
+  if ((day.burstN ?? 0) >= o.burstMax) return { ok: false, why: "cap" };
+  return { ok: true, why: "" };
+}
+export function burstNote(day: BurstDay, t: string, now: number, p: number) { (day.bursts ??= {})[t] = { at: now, p }; day.burstN = (day.burstN ?? 0) + 1; }
+// ledger.bursts gets one row per burst: an unpinged burst is logged again only after burstGapMin and burstRealertPct higher.
+export function burstLogDue(log: Record<string, BurstMark> | undefined, t: string, now: number, p: number, o: BurstCfg) {
+  const b = log?.[t];
+  return !b || (now - b.at >= o.burstGapMin * 60000 && p >= (1 + o.burstRealertPct) * b.p);
+}
+// The live quote: spread as a share of the mid (above burstMaxSpread the ping is suppressed) and whether it trades normally.
+export function burstQuotes(res: any): Record<string, { bid: number | null; ask: number | null; spread: number | null; halted: boolean }> {
+  const out: Record<string, { bid: number | null; ask: number | null; spread: number | null; halted: boolean }> = {};
+  const list = res?.data?.results || res?.results || [];
+  for (const it of Array.isArray(list) ? list : []) {
+    const q = it?.quote || it, t = String(q?.symbol || "").toUpperCase();
+    if (!t) continue;
+    const bid = num(q.bid_price), ask = num(q.ask_price), ok = bid !== null && ask !== null && bid > 0 && ask >= bid;
+    out[t] = { bid: bid || null, ask: ask || null, spread: ok ? ((ask as number) - (bid as number)) / (((ask as number) + (bid as number)) / 2) : null, halted: !!q.state && q.state !== "active" };
+  }
+  return out;
+}
+// The trade plan. Entry: a LIMIT at the signal candle's close +1% (regular hours) or +2% (pre-market, after-hours), "no higher", cancel if
+// not filled in burstFillMins. Stop at the window low, clamped 5-15% under the entry. Size (his rules): low-float runner risk
+// max(minRisk, cash x runnerRiskPct), x xhRiskMult in pre-market and after-hours, capped at runnerMaxPosPct of the cash and by buying power
+// (no margin); when the cash is tied up in a position the size stays (on total value) and the ping says to sell that first.
+export type BurstPlan = { t: string; sess: BurstSess; limit: number; stop: number; target: number; keep: number; R: number; stopPct: number; shares: number; dollars: number; riskUsd: number; tied: Tied | null; paper: boolean; short: boolean; ext: boolean };
+export function burstPlan(x: BurstRow, sess: BurstSess, a: Acct, tied: Tied | null, r: Risk = DEFAULT_RISK, o: BurstCfg = BURST_DEFAULTS, mult = 0.5): BurstPlan | null {
+  const c1 = x.c1;
+  if (!c1 || !(c1 > 0)) return null;
+  const ext = sess !== "reg", limit = rnd(c1 * (1 + (ext ? o.burstLimitExt : o.burstLimitReg)));
+  const base = x.lo6 && x.lo6 > 0 ? x.lo6 : limit * (1 - o.burstStopMax);
+  const dist = Math.min(Math.max(limit - base, o.burstStopMin * limit), o.burstStopMax * limit);
+  const stop = rnd(limit - dist), R = rnd(limit - stop);
+  if (!(R > 0) || !(stop > 0)) return null;
+  const paper = isPaper(a), bp = paper ? 100 : Math.max(0, a.bp ?? 0), value = paper ? 100 : Math.max(0, a.value ?? bp);
+  const size = (cash: number) => {
+    const risk = Math.max(r.minRisk, cash * r.runnerRiskPct) * (ext ? mult : 1), cap = cash * r.runnerMaxPosPct;
+    const n = Math.floor(Math.min(risk / R, cap / limit) + 1e-9);
+    return isFinite(n) && n > 0 ? n : 0;
+  };
+  let sh = size(bp), tiedOut: Tied | null = null, short = false;
+  if (!paper && tied && value > bp) { const full = size(value); if (full > sh && full * limit > bp + 0.005) { sh = full; tiedOut = tied; } }
+  if (!tiedOut && sh * limit > bp + 0.005) { sh = Math.max(0, Math.floor(bp / limit + 1e-9)); short = true; }
+  return { t: x.t, sess, limit, stop, target: rnd(limit + o.burstPartR * R), keep: rnd(limit + o.burstKeepR * R), R, stopPct: (limit - stop) / limit,
+    shares: sh, dollars: sh * limit, riskUsd: sh * R, tied: tiedOut, paper, short, ext };
+}
+const p4 = (v: number | null | undefined) => v !== null && v !== undefined && isFinite(v) && v < 1 ? money(v, 4) : money(v);
+type NewsFields = { catalyst?: string | null; catalystSrc?: string | null; catalystAge?: number | null; dilution?: string | null; newsChecked?: boolean };
+// The ping leads with the limit; regular hours vs pre-market/after-hours wording (Robinhood runs no stop orders then: the SELL ping is
+// the stop, and the size is his half-risk extended-hours size).
+export function burstPing(x: BurstRow & NewsFields, chk: BurstCheck, pl: BurstPlan, o: BurstCfg = BURST_DEFAULTS, mult = 0.5): Ping {
+  const usd = (v: number) => money(v, Math.abs(v) < 10 ? 2 : 0), w = Math.max(1, Math.round(o.burstWindow));
+  const where = pl.sess === "pre" ? " (pre-market)" : pl.sess === "post" ? " (after hours)" : "";
+  const title = (pl.paper ? "Paper " : "") + `BURST: ${x.t} +${Math.round((chk.pct ?? 0) * 100)}% in ${w} min at ${money(x.c1)}${where}`;
+  const lead = `Buy limit ${p4(pl.limit)}, no higher${pl.ext ? " (limit orders only)" : ""}: don't chase above it, cancel if not filled in ${o.burstFillMins} minutes.`;
+  const stopTxt = `Stop ${p4(pl.stop)} (-${Math.round(pl.stopPct * 100)}%)` + (pl.ext ? `: Robinhood won't run a stop order ${pl.sess === "pre" ? "in pre-market" : "after hours"}, so my SELL ping is your stop: sell the moment I ping.` : ".");
+  const half = Math.abs(mult - 0.5) < 1e-9 ? "Half size" : `${Math.round(mult * 100)}% size`;
+  const capped = pl.short ? ", capped by your buying power" : "";
+  const size = pl.shares < 1 ? "Your buying power can't cover a share right now."
+    : pl.ext ? `${half} (my extended-hours rule): about ${pl.shares} shares (${usd(pl.dollars)})${capped}, risking about ${usd(pl.riskUsd)}.`
+    : `About ${pl.shares} shares (${usd(pl.dollars)})${capped}; the stop costs about ${usd(pl.riskUsd)}.`;
+  const exit = `Sell half at ${p4(pl.target)} (+${fmtR(o.burstPartR)}R), then I'll trail the rest and ping you to sell.`;
+  const vx = chk.volX ?? 0, vol = vx >= 999 ? "Volume out of nowhere (nothing traded in the half hour before)" : `${Math.round(vx)}x its normal volume`;
+  const why = `${p4(x.c1)}${x.chg !== null ? `, up ${Math.round(x.chg * 100)}% today` : ""}. ${vol}: ${usdCompact(chk.dollars ?? 0)} traded in the last ${w} minutes.${x.float ? ` Float ${compact(x.float)}.` : ""}`;
+  const news = x.catalyst ? ` News: ${x.catalyst}${x.catalystSrc ? ` (${x.catalystSrc}${x.catalystAge !== null && x.catalystAge !== undefined ? ", " + ago(x.catalystAge) : ""})` : ""}.` : x.newsChecked ? " No fresh news found: be careful, this may be pure hype." : "";
+  const warn = x.dilution ? ` Warning: recent share-offering news (${x.dilution}); offerings often cap or sink these moves.` : "";
+  const tail = (pl.tied ? " " + cashLine(pl.tied) : "") + (pl.paper ? " Paper trade only: your account is under $10." : "");
+  return { t: x.t, kind: "burst", priority: pl.paper ? 2 : 5, tags: ["rocket", "zap"], price: x.c1, entry: pl.limit, stop: pl.stop, target: pl.target, title,
+    body: `${lead} ${stopTxt} ${size} ${exit} ${why}${news}${warn}${tail}`,
+    extra: { rv: chk.volX === null ? null : Math.round(chk.volX * 10) / 10, chg: chk.pct === null ? null : Math.round(chk.pct * 10000) / 10000, dollars: chk.dollars, paper: pl.paper, mode: "burst", sess: pl.sess } };
+}
+// Saved with the day's armed setups (state "triggered": no breakout ping) so a fill picks up the plan through planFor(); fills count
+// toward maxBuysPerDay like any entry, and the trade is managed with burstExit.
+export function burstArmed(pl: BurstPlan, now: number): Armed {
+  return { t: pl.t, kind: "burst", entry: pl.limit, stop: pl.stop, target: pl.target, at: now, state: "triggered", paper: pl.paper, mode: "burst", risk: pl.riskUsd, dollars: pl.dollars, shares: pl.shares };
+}
+// Burst exits for newTrade/dayTradeSignals: no breakeven move before the partial (be far out), half at +burstPartR, the rest's stop at
+// +burstKeepR, then trailed burstTrailAtr x ATR(14, 5m) under the high from +burstPartR.
+export function burstExit(o: BurstCfg = BURST_DEFAULTS): RunnerExit { return { be: 99, part: o.burstPartR, keep: o.burstKeepR, trailFrom: o.burstPartR, trailAtr: o.burstTrailAtr }; }
+// Grading a burst ping or logged burst on 1-minute bars, as if he placed the limit exactly as pinged: filled when a bar in the first
+// burstFillMins full minutes after the signal trades at or below the limit (at the limit, or the open if lower); the stop is checked on
+// the fill bar too and before targets in every bar; half at +burstPartR, the rest kept at +burstKeepR and trailed; out 15 minutes before
+// the regular close (pre-market and regular entries) or the after-hours end (after-hours entries).
+export function gradeBurst(bars: Bar[], g: { entry: number; stop: number; at: number; sess?: BurstSess | null }, closeMins = 900, o: BurstCfg = BURST_DEFAULTS): PingGrade {
+  if (!bars.length) return { outcome: "no_data", r: null, why: "no bars" };
+  if (!(g.entry > g.stop)) return { outcome: "no_data", r: null, why: "bad levels" };
+  const mm = dayClock(bars), ctHm = (at: number) => hmOf(mm(at)), pm = mm(g.at);
+  const sess = g.sess ?? (pm < 510 ? "pre" : pm < closeMins ? "reg" : "post"), end = (sess === "post" ? closeMins + 240 : closeMins) - 15;
+  const start = Math.floor(g.at / 60000) * 60000 + 60000, fillBy = start + Math.max(1, o.burstFillMins) * 60000, trs: number[] = [];
+  let prevC: number | null = null, tr: { entry: number; r: number; hi: number; trail: number; partial: boolean; fillAt: string; fillP: number } | null = null;
+  const done = (b: Bar, exitP: number, why: string): PingGrade => {
+    const t = tr!, rr = (exitP - t.entry) / t.r, r = Math.round((t.partial ? 0.5 * o.burstPartR + 0.5 * rr : rr) * 100) / 100;
+    return { outcome: r > 0.05 ? "win" : r < -0.05 ? "loss" : "scratch", r, why, fillAt: t.fillAt, fillP: rnd(t.fillP), exitAt: ctHm(b.at), exitP: rnd(exitP), mfeR: Math.round((t.hi - t.entry) / t.r * 100) / 100, partial: t.partial };
+  };
+  for (const b of bars) {
+    trs.push(prevC === null ? b.h - b.l : Math.max(b.h - b.l, Math.abs(b.h - prevC), Math.abs(b.l - prevC))); if (trs.length > 14) trs.shift();
+    prevC = b.c;
+    if (b.at < start) continue;
+    const m = mm(b.at), atr = Math.max(trs.reduce((a, q) => a + q, 0) / trs.length * 2.24, b.c * 0.004);
+    if (!tr) {
+      if (b.at >= fillBy) return { outcome: "no_fill", r: null, why: `limit not reached within ${o.burstFillMins} minutes` };
+      if (b.l > g.entry) continue;
+      const fillP = Math.min(g.entry, b.o);
+      tr = { entry: fillP, r: fillP - g.stop, hi: fillP, trail: g.stop, partial: false, fillAt: ctHm(b.at), fillP };
+      if (!(tr.r > 0)) return { outcome: "no_data", r: null, why: "filled under the stop" };
+      if (b.l <= g.stop) return done(b, g.stop, "stop");
+      continue;
+    }
+    const lvl = Math.max(g.stop, tr.trail);
+    if (b.l <= lvl) return done(b, Math.min(lvl, b.o), lvl > g.stop + 1e-9 ? "trail" : "stop");
+    tr.hi = Math.max(tr.hi, b.h);
+    if (!tr.partial && tr.hi >= tr.entry + o.burstPartR * tr.r) tr.partial = true;
+    let t = tr.trail;
+    if (tr.partial) t = Math.max(t, tr.entry + o.burstKeepR * tr.r, tr.hi - o.burstTrailAtr * atr);
+    tr.trail = t;
+    if (m >= end) return done(b, b.c, "close");
+  }
+  if (tr) return done(bars[bars.length - 1], bars[bars.length - 1].c, "end of data");
+  return { outcome: "no_fill", r: null, why: "no bars after the signal" };
 }
