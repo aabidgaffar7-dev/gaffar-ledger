@@ -41,6 +41,29 @@ new_tp = """export function trackingPing(tr: Trade): Ping {
 rep(old_tp, new_tp)
 rep(""": tr.src === "auto" ? " (levels set from today's volatility)" : " (levels from the setup)"}. I'll ping you when to sell.` };""",
     """: tr.src === "auto" ? " (levels set from today's volatility)" : tr.burst ? " (levels from the burst ping)" : " (levels from the setup)"}. I'll ping you when to sell.` };""")
+
+# Lab addendum (Nov 30) 1: stale extended-hours fields. Right after the close tradeAllDay.price and volumePostMarket can still hold the
+# previous extended session (AEHL "+52% at $19.52" at 3:00:01 PM Nov 30; it never traded above $14.01 after the close).
+rep("export const LOW15 = 'low(candleCount=3, candlePeriod=\"5m\", session=\"all\")';",
+    "export const LOW15 = 'low(candleCount=3, candlePeriod=\"5m\", session=\"all\")';\nexport const HI15 = 'high(candleCount=3, candlePeriod=\"5m\", session=\"all\")'; // v15 (Lab Nov 30): the stale-price guard")
+rep('      { display_name: "Low 15m", expression: LOW15 },\n      { display_name: "Avg day volume", expression: AVGV },',
+    '      { display_name: "Low 15m", expression: LOW15 },\n      { display_name: "High 15m", expression: HI15 },\n      { display_name: "Avg day volume", expression: AVGV },')
+rep('columns: [{ display_name: "Spread $", expression: "quote.spread" }, { display_name: "Low 15m", expression: LOW15 }, ...HALT_COLS],',
+    'columns: [{ display_name: "Spread $", expression: "quote.spread" }, { display_name: "Low 15m", expression: LOW15 }, { display_name: "High 15m", expression: HI15 }, ...HALT_COLS],')
+rep("ahChg?: number | null; ahVol?: number | null };", "ahChg?: number | null; ahVol?: number | null; high15?: number | null };")
+rep('ahChg: num(c["AH chg"]), ahVol: num(c["AH volume"]) };', 'ahChg: num(c["AH chg"]), ahVol: num(c["AH volume"]), ...(c["High 15m"] !== undefined ? { high15: num(c["High 15m"]) } : {}) };')
+rep("export function premarketPick(rows: Row[], n = 3, minDollarVol = 500000): Watch[] {",
+    "// v15 (Lab Nov 30): an extended-hours price must sit inside the recently traded range (15-minute high +10%, low -10%) when the scan\n"
+    "// returns it; a stale price from the previous session fails (AEHL at 3:00 PM Nov 30). Burst pings have the same guard as last_mismatch.\n"
+    "export function freshPrice(x: Row) { return !!x.p && !(x.high15 !== null && x.high15 !== undefined && x.p > x.high15 * 1.1) && !(x.low15 !== null && x.low15 !== undefined && x.p < x.low15 * 0.9); }\n"
+    "export function premarketPick(rows: Row[], n = 3, minDollarVol = 500000): Watch[] {")
+rep("    .filter((x) => x.p && x.chg !== null && x.chg >= 0.08 && !noCall(x.t, x.name) && !halted(x) && (x.pmDv ?? 0) >= minDollarVol",
+    "    .filter((x) => x.p && x.chg !== null && x.chg >= 0.08 && !noCall(x.t, x.name) && !halted(x) && freshPrice(x) && (x.pmDv ?? 0) >= minDollarVol")
+rep("&& x.float !== null && x.float !== undefined && x.float <= RUNNER_MAX_FLOAT && !halted(x) && !noCall(x.t, x.name)",
+    "&& x.float !== null && x.float !== undefined && x.float <= RUNNER_MAX_FLOAT && !halted(x) && !noCall(x.t, x.name) && freshPrice(x)")
+# Lab addendum 2: Anthropic-linked funds by ticker too
+rep('export const NO_CALLS = new Set(["ANT", "ANTU"]);', 'export const NO_CALLS = new Set(["ANT", "ANTU", "ANTC", "ANTO", "AIL"]); // v15: the 2x Anthropic funds (Lab Nov 30)')
+
 s = s.rstrip("\n") + "\n\n" + open('/home/claude/v15work/patch/logic_block.ts').read()
 open(dst, 'w').write(s)
 print("logic ok")

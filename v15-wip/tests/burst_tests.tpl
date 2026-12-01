@@ -1,6 +1,6 @@
 
 // ---------- v15 burst detector ----------
-import { BURST_DEFAULTS, burstArmed, burstCfgOf, burstCheck, burstDedupe, burstDue, burstEvery, burstExit, burstGate, burstLogDue, burstNote, burstOn, burstPing, burstPlan, burstQuotes, burstScan, burstSession, burstSplit, gradeBurst, haltMs, rnd, scanTotal, toBurstRow, toBurstRows, uniqRows, type BurstRow } from "../scanner/logic.ts";
+import { BURST_DEFAULTS, burstArmed, burstCfgOf, burstCheck, burstDedupe, burstDue, burstEvery, burstExit, burstGate, burstLogDue, burstNote, burstOn, burstPing, burstPlan, burstQuotes, burstScan, burstSession, burstSplit, freshPrice, gradeBurst, haltMs, rnd, scanTotal, toBurstRow, toBurstRows, uniqRows, type BurstRow } from "../scanner/logic.ts";
 
 // Scanner-like rows built from the research's Robinhood 1-minute bars at each backtest signal minute (volumes x1.5: scanner volume
 // runs 1.3-2.4x the minute bars; float assumed 5M): [ticker, day, CT minutes, c1, c6, hi6, lo6, v5, v35, $ traded 5m, day change].
@@ -263,4 +263,20 @@ Deno.test("planFor v15: a burst plan applies only near its entry, in its own ses
   assertEquals(planFor([std, pre], "RETO", null, { open: true, fill: 5.6, now: Date.parse("2026-11-30T14:32:00Z") }).plan, { stop: 5.2, target: 6.1, mode: "runner" }, "an earlier setup plan still applies");
   assertEquals(planFor([b], "RETO").plan, { stop: 5.06, target: 7.73, mode: "burst" }, "no fill or time given: the plan");
   assert(noCall("ANTC", "Defiance 2X ANT Long Daily ETF") && noCall("ANTO", "Direxion Daily Anthropic Bull 2X ETF") && noCall("ANTU") && !noCall("AEHL", "Antelope Enterprise"));
+});
+
+Deno.test("Lab Nov 30 stale-price guard: an extended-hours price outside its 15-minute range is dropped (AEHL $19.52 at 3:00 PM); 2x ANT funds are no-calls", () => {
+  const ah = (o: Partial<Row>) => row({ t: "AEHL", name: "Antelope Enterprise", p: 19.52, ahChg: 0.52, ahVol: 2.4e6, float: 16.5e6, spr: 0.02, low15: 13.2, high15: 14.01, status: "Regular", ...o });
+  const opts = { minPrice: 0.5, maxPrice: 30, minChg: 0.2, minDollarVol: 1_000_000, maxSpread: 0.012, maxSpreadLow: 0.015 };
+  assertEquals(ahAlertPick([ah({})], opts).length, 0, "52% above its 15-minute high: a stale after-hours price");
+  assertEquals(ahAlertPick([ah({ p: 14.5 })], opts).map((x) => x.t), ["AEHL"], "inside the band");
+  assertEquals(ahAlertPick([ah({ p: 14.5, high15: undefined, low15: undefined })], opts).length, 1, "no 15-minute range returned: not judged");
+  const pm = (o: Partial<Row>) => row({ t: "NRSN", p: 3.0, chg: 0.5, pmVol: 2e6, avgVol: 1e6, float: 5e6, low15: 2.8, high15: 3.1, status: "Regular", ...o });
+  assertEquals(pmAlertPick([pm({})], 0.3, 2e6).map((x) => x.t), ["NRSN"]);
+  assertEquals(pmAlertPick([pm({ p: 4.5 })], 0.3, 2e6).length, 0, "45% over the 15-minute high");
+  assertEquals(pmAlertPick([pm({ p: 2.4 })], 0.3, 2e6).length, 0, "more than 10% under the 15-minute low");
+  assert(freshPrice(pm({})) && !freshPrice(pm({ p: 4.5 })) && !freshPrice(pm({ p: null })));
+  assertEquals(toRows({ data: { result: { results: [{ ticker: "AEHL", columns: { Last: "19.52", "Low 15m": "13.2", "High 15m": "14.01" } }] } } })[0].high15, 14.01);
+  for (const t of ["ANT", "ANTU", "ANTC", "ANTO", "AIL"]) assert(noCall(t), t);
+  assert(noCall("ANTC", "Defiance 2X ANT Long Daily ETF"));
 });

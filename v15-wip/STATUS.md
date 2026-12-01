@@ -1,6 +1,6 @@
 # v15 burst detector: work in progress (Nov 30 2026, 7:10 PM CT)
 
-State: scanner/index.ts, scanner/logic.ts, scanner_tests/logic_test.ts on this branch = v15 integrated on v14.1 source
+State: v15 on v14.1 + Lab Nov 30 addendum items 1-2 (stale-price guard freshPrice, NO_CALLS ANTC/ANTO/AIL). 72 tests pass, deno check clean. Lab finished 7:34 PM, shipped no code.
 (ledger.files index.ts/logic.ts version 15, logic_test.ts version 6). 71 tests pass (54 v14.1 + 17 burst), deno check clean. NOT deployed.
 
 Rebuild from v14.1 if the base changes (e.g. the nightly Lab ships a new version):

@@ -3,7 +3,7 @@
 export const HOLIDAYS = ["2026-11-26", "2026-12-25", "2027-01-01", "2027-01-18", "2027-02-15", "2027-03-26", "2027-05-31", "2027-06-18", "2027-07-05", "2027-09-06", "2027-11-25", "2027-12-24"];
 export const EARLY = ["2026-11-27", "2026-12-24", "2027-11-26"];
 // Claude is made by Anthropic, so the desk makes no calls and sends no alerts on ANT.
-export const NO_CALLS = new Set(["ANT", "ANTU"]);
+export const NO_CALLS = new Set(["ANT", "ANTU", "ANTC", "ANTO", "AIL"]); // v15: the 2x Anthropic funds (Lab Nov 30)
 // Lab v13: ANTU (a 2x ANT fund) and any company or fund whose name mentions Anthropic get no calls either.
 export function noCall(t: string, name?: string | null) { return NO_CALLS.has(t) || /\banthropic\b/i.test(name || "") || /\bANT\b/.test(name || ""); /* v15: "2X ANT Long" funds too */ }
 // Leveraged ETFs he approved for same-day trades on strong market-direction days, with the index fund that sets the direction.
@@ -72,6 +72,7 @@ export const RUNNERS = runnersScan();
 const PM_VOL = 'volume(candleCount=6, candlePeriod="1h", session="all")';
 // The 15-minute low across all sessions (confirmed with preview_scan Nov 29: the minimum of the last three 5-minute candles).
 export const LOW15 = 'low(candleCount=3, candlePeriod="5m", session="all")';
+export const HI15 = 'high(candleCount=3, candlePeriod="5m", session="all")'; // v15 (Lab Nov 30): the stale-price guard
 // v14: hours = hourly candles since 4:00 AM ET (pmHours); 6 keeps the 8:20 list exactly as before.
 export function premarketScan(minPrice = 0.5, hours = 6) {
   const h = Math.min(Math.max(Math.round(hours), 1), 12), vol = h === 6 ? PM_VOL : `volume(candleCount=${h}, candlePeriod="1h", session="all")`;
@@ -85,6 +86,7 @@ export function premarketScan(minPrice = 0.5, hours = 6) {
     columns: [
       { display_name: "PM high", expression: `high(candleCount=${h}, candlePeriod="1h", session="all")` },
       { display_name: "Low 15m", expression: LOW15 },
+      { display_name: "High 15m", expression: HI15 },
       { display_name: "Avg day volume", expression: AVGV },
       { display_name: "Float", expression: "fundamental.sharesFloat" },
       { display_name: "Spread $", expression: "quote.spread" },
@@ -103,12 +105,12 @@ export function watchScan(symbols: string[]) {
   };
 }
 
-export type Row = { t: string; name: string; p: number | null; chg: number | null; rv: number | null; vwap: number | null; hi: number | null; lo: number | null; spr: number | null; atr: number | null; pl: number | null; float?: number | null; status?: string | null; haltEnd?: number | null; vol?: number | null; pmHi?: number | null; pmVol?: number | null; avgVol?: number | null; vol15?: number | null; low15?: number | null; bid?: number | null; ahChg?: number | null; ahVol?: number | null };
+export type Row = { t: string; name: string; p: number | null; chg: number | null; rv: number | null; vwap: number | null; hi: number | null; lo: number | null; spr: number | null; atr: number | null; pl: number | null; float?: number | null; status?: string | null; haltEnd?: number | null; vol?: number | null; pmHi?: number | null; pmVol?: number | null; avgVol?: number | null; vol15?: number | null; low15?: number | null; bid?: number | null; ahChg?: number | null; ahVol?: number | null; high15?: number | null };
 export function num(v: unknown): number | null { if (v === null || v === undefined || v === "") return null; const n = parseFloat(String(v)); return isFinite(n) ? n : null; }
 export function toRow(r: any): Row {
   const c = (r && r.columns) || {};
   return { t: String(r?.ticker || c.Symbol || "").toUpperCase(), name: c.Name || "", p: num(c.Last), chg: num(c["% Change"]), rv: num(c["Rel vol (10d)"]), vwap: num(c.VWAP), hi: num(c.High), lo: num(c.Low), spr: num(c["Spread $"]), atr: num(c["ATR (14, 5m)"]), pl: num(c["Prev low"]),
-    float: num(c.Float), status: c.Status ? String(c.Status) : null, haltEnd: num(c["Halt end"]), vol: num(c.Volume ?? c["Day volume"]), pmHi: num(c["PM high"] ?? c["Pre-market high"]), pmVol: num(c["PM volume"]), avgVol: num(c["Avg day volume"]), vol15: num(c["Vol 15m"]), low15: num(c["Low 15m"]), bid: num(c["Bid Price"] ?? c.Bid), ahChg: num(c["AH chg"]), ahVol: num(c["AH volume"]) };
+    float: num(c.Float), status: c.Status ? String(c.Status) : null, haltEnd: num(c["Halt end"]), vol: num(c.Volume ?? c["Day volume"]), pmHi: num(c["PM high"] ?? c["Pre-market high"]), pmVol: num(c["PM volume"]), avgVol: num(c["Avg day volume"]), vol15: num(c["Vol 15m"]), low15: num(c["Low 15m"]), bid: num(c["Bid Price"] ?? c.Bid), ahChg: num(c["AH chg"]), ahVol: num(c["AH volume"]), ...(c["High 15m"] !== undefined ? { high15: num(c["High 15m"]) } : {}) };
 }
 export function toRows(res: any): Row[] {
   const d = res?.data?.result || res?.result || res?.data || res || {};
@@ -255,9 +257,12 @@ export function setupPing(x: Setup, paper: boolean, bp: number): Ping {
 export type Watch = Row & { score: number; pmRv: number | null; pmRot?: number | null; pmDv?: number | null; catalyst?: string | null; catalystSrc?: string | null; catalystAge?: number | null; dilution?: string | null; deal?: string | null; newsChecked?: boolean };
 // Judged by TODAY's pre-market dollar volume and float rotation, not the stock's history: v9's 100K average-volume floor
 // dropped NRSN (normally ~21K shares a day) the morning it traded 18M shares before the open and ran +330%.
+// v15 (Lab Nov 30): an extended-hours price must sit inside the recently traded range (15-minute high +10%, low -10%) when the scan
+// returns it; a stale price from the previous session fails (AEHL at 3:00 PM Nov 30). Burst pings have the same guard as last_mismatch.
+export function freshPrice(x: Row) { return !!x.p && !(x.high15 !== null && x.high15 !== undefined && x.p > x.high15 * 1.1) && !(x.low15 !== null && x.low15 !== undefined && x.p < x.low15 * 0.9); }
 export function premarketPick(rows: Row[], n = 3, minDollarVol = 500000): Watch[] {
   return rows.map((x) => ({ ...x, pmRv: x.pmVol && x.avgVol ? x.pmVol / x.avgVol : null, pmRot: x.pmVol && x.float ? x.pmVol / x.float : null, pmDv: x.pmVol && x.p ? x.pmVol * x.p : null }))
-    .filter((x) => x.p && x.chg !== null && x.chg >= 0.08 && !noCall(x.t, x.name) && !halted(x) && (x.pmDv ?? 0) >= minDollarVol
+    .filter((x) => x.p && x.chg !== null && x.chg >= 0.08 && !noCall(x.t, x.name) && !halted(x) && freshPrice(x) && (x.pmDv ?? 0) >= minDollarVol
       && ((x.pmRv === null && x.pmRot === null) || (x.pmRv ?? 0) >= 0.1 || (x.pmRot ?? 0) >= 0.1))
     .map((x) => ({ ...x, score: Math.min((x.chg || 0) * 100, 100) / 10 + Math.min(Math.max(x.pmRv || 0, x.pmRot || 0), 3) * 2.5 + (x.float && x.float < 20e6 ? 2 : 0) + (x.float && x.float < 5e6 ? 1 : 0)
       + Math.min(Math.max(Math.log10((x.pmDv || 1) / 1e5), 0), 3) }))
@@ -887,14 +892,14 @@ export function ahScan(o: { minPrice: number; maxPrice: number; minChg: number }
       { expression: "fundamental.sharesFloat", predicate: "<=", values: [String(RUNNER_MAX_FLOAT)], display_title: "Float" },
       { expression: "volumePostMarket", predicate: ">=", values: ["50000"], display_title: "AH volume" },
     ],
-    columns: [{ display_name: "Spread $", expression: "quote.spread" }, { display_name: "Low 15m", expression: LOW15 }, ...HALT_COLS],
+    columns: [{ display_name: "Spread $", expression: "quote.spread" }, { display_name: "Low 15m", expression: LOW15 }, { display_name: "High 15m", expression: HI15 }, ...HALT_COLS],
   };
 }
 export type AhOpts = { minPrice: number; maxPrice: number; minChg: number; minDollarVol: number; maxSpread: number; maxSpreadLow: number };
 export function ahAlertPick(rows: Row[], o: AhOpts): Watch[] {
   return rows.map((x) => ({ ...x, pmRv: null, pmDv: x.ahVol && x.p ? x.ahVol * x.p : null, score: x.ahChg ?? 0 }))
     .filter((x) => !!x.p && x.p >= o.minPrice && x.p <= o.maxPrice && (x.ahChg ?? 0) >= o.minChg && (x.pmDv ?? 0) >= o.minDollarVol
-      && x.float !== null && x.float !== undefined && x.float <= RUNNER_MAX_FLOAT && !halted(x) && !noCall(x.t, x.name)
+      && x.float !== null && x.float !== undefined && x.float <= RUNNER_MAX_FLOAT && !halted(x) && !noCall(x.t, x.name) && freshPrice(x)
       && !(x.spr && x.spr > 0 && x.spr / (x.p as number) > 2 * ((x.p as number) < 2 ? o.maxSpreadLow : o.maxSpread)))
     .sort((a, b) => b.score - a.score);
 }
