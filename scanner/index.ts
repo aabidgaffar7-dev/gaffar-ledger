@@ -4,6 +4,10 @@
 //         GET /dry?k=[&pm=1|&runners=1] (setups, the pre-market list or the runner universe, without pinging) · GET /replay?k=&t=A,B&d=YYYY-MM-DD[&v=be:1.5~pbStop:1.5] · POST /test?k=
 //         GET /grade?k=&d=YYYY-MM-DD[&write=1] (Lab v13: every setup ping of a day scored on 1-minute bars; write=1 saves outcome and r to ledger.signals)
 //         GET /dry?k=&xh=1[&at=ISO time] (v14: the pre-market open ping, pre-market alerts and after-hours alerts as they would read at that time)
+//         GET /dry?k=&burst=1[&at=ISO time] (v15: the burst scan with every row's verdict and the pings it would send; nothing sent or saved)
+//         GET /grade?k=&d=YYYY-MM-DD&bursts=1[&write=1] (v15: every logged burst of a day, pinged or not, graded from its plan; write=1 saves outcome and r)
+// v15 burst detector (Nov 29): a ping the moment a runner-universe stock explodes (up 15%+ over 5 one-minute candles on 10x its normal
+// volume with $750K+ traded) in pre-market, regular hours or after-hours, led by a limit anchored to the signal candle; ledger.bursts logs every burst.
 // v14 hours (CT): silent early watch 3:00-6:00 AM, pre-market pings 6:00-8:30, regular session 8:30-3:00, after-hours to 7:00 PM
 // (12:00-4:00 PM on early-close days). Extended-hours plans are limit orders at half his normal risk; the SELL ping is the stop.
 // v14.1 (Nov 29 review hotfix): one-shot seen keys are written only after the pings go out; the open ping marks every ticker it lists;
@@ -12,7 +16,7 @@
 // get_equity_historicals and get_equity_fundamentals, nothing else. It never places orders.
 // News comes from public RSS headline feeds (Yahoo Finance, Google News); nothing is posted anywhere but his ntfy topic.
 import postgres from "npm:postgres@3.4.4";
-import { acctFresh, armOf, clock, dayTradeHeld, hasDayPlan, heldKey, pmKey, pmOpenMarks, redact, xhArmable, type Mark, ahAlertPick, ahAlertPing, ahScan, isPaper, phaseOf, pmHours, pmOpenPing, scanDue, sizeFor, tiedOf, xhArmed, xhPlan, xhPlanText, type Tied, DEFAULT_RISK, EARLY, ETFS, EXIT_DEFAULTS, MOVERS, NO_CALLS, RUNNER_DEFAULTS, RUNNER_EXIT, ctNow, gradePing, noCall, openTradePings, planFor, type Bar, type PingGrade, parseVariants, replayAgg, replayTrades, type ExitOpts, type RunnerExit, type SimResult, armedSignals, barsFrom, classifyNews, dayTradeSignals, etfSetup, gradeOf, holdSignals, isSwing, money, newTrade, parseRss, pmAlertPick, pmAlertPing, premarketPick, premarketPing, premarketScan, quoteRows, rankScore, replaySim, replaySummary, resize, runnerCheck, runnerQualifies, runnersScan, session, setup, setupPing, sizing, toRows, trackingPing, watchScan, type Armed, type DeskExit, type News, type Ping, type Pos, type Risk, type Row, type RunnerOpts, type Setup, type Trade, type Watch } from "./logic.ts";
+import { BURST_DEFAULTS, burstArmed, burstCfgOf, burstCheck, burstDedupe, burstDue, burstEvery, burstExit, burstGate, burstLogDue, burstNote, burstOn, burstPing, burstPlan, burstQuotes, burstScan, burstSessOf, burstSplit, gradeBurst, scanTotal, toBurstRows, uniqRows, type BurstCfg, type BurstCheck, type BurstPlan, type BurstRow, type BurstSess, acctFresh, armOf, clock, dayTradeHeld, hasDayPlan, heldKey, pmKey, pmOpenMarks, redact, xhArmable, type Mark, ahAlertPick, ahAlertPing, ahScan, isPaper, phaseOf, pmHours, pmOpenPing, scanDue, sizeFor, tiedOf, xhArmed, xhPlan, xhPlanText, type Tied, DEFAULT_RISK, EARLY, ETFS, EXIT_DEFAULTS, MOVERS, NO_CALLS, RUNNER_DEFAULTS, RUNNER_EXIT, ctNow, gradePing, noCall, openTradePings, planFor, type Bar, type PingGrade, parseVariants, replayAgg, replayTrades, type ExitOpts, type RunnerExit, type SimResult, armedSignals, barsFrom, classifyNews, dayTradeSignals, etfSetup, gradeOf, holdSignals, isSwing, money, newTrade, parseRss, pmAlertPick, pmAlertPing, premarketPick, premarketPing, premarketScan, quoteRows, rankScore, replaySim, replaySummary, resize, runnerCheck, runnerQualifies, runnersScan, session, setup, setupPing, sizing, toRows, trackingPing, watchScan, type Armed, type DeskExit, type News, type Ping, type Pos, type Risk, type Row, type RunnerOpts, type Setup, type Trade, type Watch } from "./logic.ts";
 
 const sql = postgres(Deno.env.get("SUPABASE_DB_URL")!, { prepare: false, max: 1, idle_timeout: 5, connect_timeout: 10 });
 const FN = (Deno.env.get("SUPABASE_URL") ?? "").replace(/\/$/, "") + "/functions/v1/ledger";
@@ -28,9 +32,10 @@ const LEDGER = "https://claude.ai/artifact/7dmAa6HTmQT7fnecEGZgZu";
 const ALLOWED_TOOLS = new Set(["get_equity_positions", "get_portfolio", "preview_scan", "get_equity_quotes", "get_equity_historicals", "get_equity_fundamentals"]);
 
 // buys = setup pings sent today (capped by maxSetupPings); entries = day trades he actually opened (capped by maxBuysPerDay).
-type Day = { date: string; armed: Armed[]; trades: Record<string, Trade>; losses: number; stopped: boolean; buys: number; lastBuyAt: number; prevLow: Record<string, number>; planLoaded?: boolean; entries?: number; lastRunnerScan?: number; pmAlerts?: number; ahAlerts?: number; closed?: Record<string, number> };
+type Day = { date: string; armed: Armed[]; trades: Record<string, Trade>; losses: number; stopped: boolean; buys: number; lastBuyAt: number; prevLow: Record<string, number>; planLoaded?: boolean; entries?: number; lastRunnerScan?: number; pmAlerts?: number; ahAlerts?: number; closed?: Record<string, number>;
+  bursts?: Record<string, { at: number; p: number }>; burstN?: number; burstLog?: Record<string, { at: number; p: number }>; lastBurstScan?: number }; // v15 burst state
 type Session = ReturnType<typeof session>;
-type Cfg = Risk & { lossPct: number; maxBuysPerDay: number; maxLossesPerDay: number; enabled: boolean; runners: boolean; etfs: boolean; news: boolean; fast: boolean; premarket: boolean;
+type Cfg = Risk & BurstCfg & { lossPct: number; maxBuysPerDay: number; maxLossesPerDay: number; enabled: boolean; runners: boolean; etfs: boolean; news: boolean; fast: boolean; premarket: boolean;
   runnerMinPrice: number; runnerMaxPrice: number; runnerMinChg: number; runnerRvol: number; runnerRotation: number; runnerSurge: number; runnerMinDollarVol: number; runnerMaxSpread: number; runnerMaxSpreadLow: number;
   pmMinDollarVol: number; pmAlerts: boolean; pmAlertChg: number; pmAlertDollarVol: number; pmAlertMax: number; hotScan: boolean; hotTo: number; maxSetupPings: number; setupGapSec: number; logCandidates: boolean;
   runnerPbStop: number; runnerBoStop: number; runnerBoMaxChg: number; runnerBeR: number; runnerPartR: number; runnerKeepR: number; runnerTrailFromR: number; runnerTrailAtr: number;
@@ -38,7 +43,9 @@ type Cfg = Risk & { lossPct: number; maxBuysPerDay: number; maxLossesPerDay: num
 // His rules from Nov 24 2026: bigger positions on the best setups, sized from cash only (no margin borrowing).
 // v10 (Nov 25): runners down to $0.50 with a three-way volume test, pre-market alerts, a hot scan in the first two hours,
 // and the daily cap counts his actual entries, not pings. Every threshold is tunable through ledger.kv 'config'.
-const CFG_DEFAULTS: Cfg = { ...DEFAULT_RISK, lossPct: 8, maxBuysPerDay: 8, maxLossesPerDay: 2, enabled: true, runners: true, etfs: true, news: true, fast: true, premarket: true,
+// v15: the burst detector's keys (BURST_DEFAULTS in logic.ts: burst on/off, burstPct, burstVolX, burstMinDollarVol, burstMax, burstGapMin, ...) are
+// tunable here too. The sizing keys above stay his rules.
+const CFG_DEFAULTS: Cfg = { ...DEFAULT_RISK, ...BURST_DEFAULTS, lossPct: 8, maxBuysPerDay: 8, maxLossesPerDay: 2, enabled: true, runners: true, etfs: true, news: true, fast: true, premarket: true,
   runnerMinPrice: RUNNER_DEFAULTS.minPrice, runnerMaxPrice: RUNNER_DEFAULTS.maxPrice, runnerMinChg: RUNNER_DEFAULTS.minChg, runnerRvol: RUNNER_DEFAULTS.rvol, runnerRotation: RUNNER_DEFAULTS.rotation,
   runnerSurge: RUNNER_DEFAULTS.surge, runnerMinDollarVol: RUNNER_DEFAULTS.minDollarVol, runnerMaxSpread: RUNNER_DEFAULTS.maxSpread, runnerMaxSpreadLow: RUNNER_DEFAULTS.maxSpreadLow,
   pmMinDollarVol: 500000, pmAlerts: true, pmAlertChg: 0.3, pmAlertDollarVol: 2_000_000, pmAlertMax: 8, hotScan: true, hotTo: 630, maxSetupPings: 24, setupGapSec: 120, logCandidates: true,
@@ -366,7 +373,7 @@ function canArm(cfg: Cfg, s: Session, day: Day, now: number) {
 async function pickSetup(m: Mcp, cfg: Cfg, s: Session, day: Day, ctx: Pick, now: number): Promise<{ ping: Ping | null; found: number }> {
   const arm = canArm(cfg, s, day, now);
   if (!(s.open && s.c.mins >= 510 && s.c.mins < s.close - 30) || (!arm && !(cfg.logCandidates && cfg.runners))) return { ping: null, found: -1 };
-  const recent = new Set(day.armed.filter((a) => a.mode !== "xh" && now - a.at < 90 * 60000).map((a) => a.t)); // v14: an extended-hours plan doesn't block the regular setup
+  const recent = new Set(day.armed.filter((a) => a.mode !== "xh" && now - a.at < (a.mode === "burst" ? cfg.burstGapMin : 90) * 60000).map((a) => a.t)); // v15: a burst plan blocks it for burstGapMin // v14: an extended-hours plan doesn't block the regular setup
   const { list, log } = await findSetups({ m, cfg, cash: ctx.cash, heldSet: ctx.heldSet, recent, hmap: ctx.hmap, today: s.c.date, notes: ctx.notes, runnersOnly: ctx.runnersOnly, arm });
   day.lastRunnerScan = now;
   const best = arm ? list[0] : undefined;
@@ -396,6 +403,97 @@ async function sendPings(pings: Ping[], today: string): Promise<number> {
   return sent;
 }
 
+// ---------- v15 burst detector: one scan per burst tick, verdicts, plans and pings; every burst logged ----------
+type BurstEv = { x: BurstRow & Newsy; chk: BurstCheck; reason: string; pinged: boolean; plan: BurstPlan | null; spread: number | null };
+type BurstOut = { pings: Ping[]; evs: BurstEv[]; checked: { x: BurstRow & Newsy; chk: BurstCheck }[]; rows: number; splits: number; acct: any };
+// One preview_scan; when it hits the 200-row cap, the band under the lowest Last is re-run (at most 3 more times; counted in splits).
+async function burstRows(m: Mcp, bc: BurstCfg, out: BurstOut): Promise<BurstRow[]> {
+  const pages: BurstRow[][] = [];
+  let band: [number, number] | null = [bc.burstMinPrice, bc.burstMaxPrice];
+  for (let i = 0; band && i < 4; i++) {
+    const res = await m.call("preview_scan", burstScan(bc, band)), rows = toBurstRows(res);
+    pages.push(rows);
+    band = burstSplit(rows, scanTotal(res), band);
+    if (band) out.splits++;
+  }
+  return uniqRows(pages);
+}
+// The burst step (minute scan and 15-second loop share it, on the burstDue cadence): the rule on every row, then for qualifying bursts
+// his gates (8:35 rule, daily loss limit, maxBuysPerDay), dedupe and the daily cap, the live spread, the news (deal or share-offering
+// news blocks the ping), the plan and the ping; each sent plan is armed (mode "burst") so a fill takes its levels. dry: nothing saved.
+async function burstStep(m: Mcp, cfg: Cfg, s: Session, day: Day, now: number, ctx: { acct: any; heldSet: Set<string>; tied: Tied | null; notes: string[]; marks: Mark[]; dry?: boolean }): Promise<BurstOut> {
+  const bc = burstCfgOf(cfg), bs = burstSessOf(s), mins = s.c.mins, today = s.c.date;
+  const out: BurstOut = { pings: [], evs: [], checked: [], rows: 0, splits: 0, acct: ctx.acct };
+  if (!bs || !burstOn(bc, bs, mins, s.close)) return out;
+  if (!ctx.dry) day.lastBurstScan = now;
+  // never ANT, ANTU or an Anthropic-named fund: no ping and no log row
+  const rows = (await burstRows(m, bc, out)).filter((x) => !noCall(x.t, x.name)) as (BurstRow & Newsy)[];
+  out.rows = rows.length;
+  out.checked = rows.map((x) => ({ x, chk: burstCheck(x, bc, bs, mins, s.close, now) }));
+  const passes = out.checked.filter((z) => z.chk.ok).sort((a, b) => (b.chk.volX ?? 0) - (a.chk.volX ?? 0) || (b.chk.dollars ?? 0) - (a.chk.dollars ?? 0));
+  const blocked = passes.length ? new Set((await sql`select split_part(key, ':', 2) as t from ledger.seen where key like ${today + ":%:blocked"}`).map((r: any) => String(r.t))) : new Set<string>();
+  const room = Math.max(0, bc.burstMax - (day.burstN ?? 0)), perTick = Math.max(0, Math.round(bc.burstPerTick)), live: BurstEv[] = [];
+  for (const { x, chk } of passes) {
+    const g = burstGate(bs, mins, day, cfg.maxBuysPerDay, bc), d = burstDedupe(day, x.t, now, x.c1 as number, bc, ctx.heldSet);
+    let reason = blocked.has(x.t) ? "blocked" : g ?? (d.ok ? "" : d.why === "cap" ? "cap" : "dupe_" + d.why);
+    if (!reason && live.length >= room) reason = "cap";
+    else if (!reason && live.length >= perTick) reason = "per_tick";
+    const ev: BurstEv = { x, chk, reason, pinged: false, plan: null, spread: null };
+    out.evs.push(ev);
+    if (!reason) live.push(ev);
+  }
+  if (live.length) {
+    try {
+      const q = burstQuotes(await m.call("get_equity_quotes", { symbols: live.map((e) => e.x.t) }));
+      for (const e of live) { const z = q[e.x.t]; e.spread = z?.spread ?? null; e.reason = !z || z.spread === null ? "no_quote" : z.halted ? "halt" : z.spread > bc.burstMaxSpread ? "spread" : ""; }
+    } catch (e) { if (isRateLimit(e)) throw e; ctx.notes.push("burst quotes: " + String(e).slice(0, 100)); for (const v of live) v.reason = "no_quote"; }
+    const ok = live.filter((e) => !e.reason);
+    if (ok.length && cfg.news) await enrich(ok.map((e) => e.x), ctx.notes);
+    for (const e of ok) if (e.x.deal || e.x.dilution) e.reason = "news_block";
+    if (!ctx.dry && live.some((e) => !e.reason)) out.acct = await freshAcct(m, ctx.acct, ctx.heldSet, now, ctx.notes);
+  }
+  const rk = riskOf(cfg);
+  for (const e of out.evs) e.plan = burstPlan(e.x, bs, out.acct || {}, ctx.tied, rk, bc, cfg.xhRiskMult);
+  for (const e of live) {
+    if (e.reason) continue;
+    if (!e.plan) { e.reason = "no_plan"; continue; }
+    out.pings.push(burstPing(e.x, e.chk, e.plan, bc, cfg.xhRiskMult));
+    e.pinged = true;
+    if (ctx.dry) continue;
+    burstNote(day, e.x.t, now, e.x.c1 as number);
+    day.armed.push(burstArmed(e.plan, now));
+    // the pre-market and after-hours runner alerts skip a ticker that just got its burst ping (written after the pings go out)
+    if (bs !== "reg") ctx.marks.push([bs === "pre" ? pmKey(today, e.x.t) : `${today}:${e.x.t}:ah_runner`, { p: e.x.c1, burst: true }]);
+  }
+  if (!ctx.dry) await logBursts(today, bs, day, now, out, cfg);
+  return out;
+}
+// ledger.candidates: every row of the burst scan (reason burst, burst_<failed rule>, or pinged). ledger.bursts: one row per burst, pinged
+// or not (with the reason), with its plan, for the Lab's out-of-sample grading (/grade?bursts=1).
+async function logBursts(today: string, bs: BurstSess, day: Day, now: number, out: BurstOut, cfg: Cfg) {
+  const bc = burstCfgOf(cfg), r4 = (v: number | null) => v === null ? null : Math.round(v * 10000) / 10000, r1 = (v: number | null) => v === null ? null : Math.round(v * 10) / 10;
+  if (cfg.logCandidates && out.checked.length) {
+    const evOf = new Map(out.evs.map((e) => [e.x.t, e]));
+    await logCands(today, out.checked.map(({ x, chk }) => {
+      const e = evOf.get(x.t);
+      return { t: x.t, p: x.p, chg: x.chg, reason: e?.pinged ? "pinged" : chk.ok ? "burst" : "burst_" + chk.why,
+        info: { src: "burst", pct5: r4(chk.pct), volX: r1(chk.volX), dollars5: x.dollars5, c1: x.c1, c6: x.c6, hi6: x.hi6, lo6: x.lo6, float: x.float ?? null, spr: x.spr, status: x.status ?? null, why: e ? e.reason || "pinged" : chk.why } };
+    }), null);
+  }
+  const sel = out.evs.filter((e) => e.pinged || burstLogDue(day.burstLog, e.x.t, now, e.x.c1 as number, bc));
+  if (!sel.length) return;
+  for (const e of sel) (day.burstLog ??= {})[e.x.t] = { at: now, p: e.x.c1 as number };
+  const list = sel.map((e) => ({ t: e.x.t, session: bs, price: e.x.c1, chg5: r4(e.chk.pct), volx: r1(e.chk.volX), dollars: e.x.dollars5, window_high: e.x.hi6, window_low: e.x.lo6,
+    pinged: e.pinged, reason: e.pinged ? null : e.reason, plan: e.plan,
+    info: { last: e.x.p, chg: e.x.chg, c6: e.x.c6, v5: e.x.v5, v35: e.x.v35, float: e.x.float ?? null, spr: e.x.spr, spread: r4(e.spread), atr: e.x.atr, status: e.x.status ?? null,
+      catalyst: e.x.catalyst ?? null, dilution: e.x.dilution ?? null, deal: e.x.deal ?? null, ct: ctNow(new Date(now)).hm } }));
+  try {
+    await sql`insert into ledger.bursts (date, t, session, price, chg5, volx, dollars, window_high, window_low, pinged, reason, plan, info)
+      select ${today}::date, r.t, r.session, r.price, r.chg5, r.volx, r.dollars, r.window_high, r.window_low, r.pinged, r.reason, r.plan, r.info
+      from jsonb_to_recordset(${sql.json(list as any)}::jsonb) as r(t text, session text, price numeric, chg5 numeric, volx numeric, dollars numeric, window_high numeric, window_low numeric, pinged boolean, reason text, plan jsonb, info jsonb)`;
+  } catch (e) { console.log("burst log failed: " + String(e).slice(0, 160)); }
+}
+
 // ---------- the minute-by-minute scan ----------
 async function lockWait(tries = 8): Promise<boolean> {
   for (let i = 0; i < tries; i++) { if (await lock()) return true; await new Promise((r) => setTimeout(r, 750)); }
@@ -413,7 +511,7 @@ async function scan(req: Request) {
   // v14.1: every minute only while he holds a day trade (dayTradeHeld); swing holdings like NVDA are checked every 5 minutes.
   let holding = false;
   if (s.pre || s.post) { const d = await kvGet("day"); holding = dayTradeHeld((((await kvGet("positions"))?.list || []) as Pos[]), d?.date === s.c.date ? d.trades || {} : {}); }
-  if (!scanDue(s, cfg, holding)) return json({ skipped: `${phaseOf(s)}: not due this minute` });
+  if (!scanDue(s, cfg, holding) && !((s.pre || s.post) && burstOn(burstCfgOf(cfg), burstSessOf(s), s.c.mins, s.close))) return json({ skipped: `${phaseOf(s)}: not due this minute` }); // v15: bursts every minute
   if (!(await kvGet("rh_tokens"))?.access_token) return json({ skipped: "not connected" });
   const backoff = await kvGet("backoff_until");
   if (typeof backoff === "number" && now < backoff) return json({ skipped: "backing off" });
@@ -524,6 +622,17 @@ async function runScan(s: Session, cfg: Cfg, now: number) {
         marks.push(...pmOpenMarks(today, list)); // v14.1: every listed ticker counts as alerted, so 6:01 doesn't alert them again
       } catch (e) { if (isRateLimit(e)) throw e; notes.push("pre-market open: " + String(e).slice(0, 140)); }
     }
+    // 0') v15 burst detector, every session he can trade, on the burstDue cadence (this loop: every minute; the 15-second loop takes the faster
+    // 8:35-10:30 ticks). Regular-session bursts before 8:35 are logged, then pinged from 8:35 if they still qualify.
+    let burstInfo: Record<string, unknown> | null = null;
+    if (burstOn(burstCfgOf(cfg), burstSessOf(s), s.c.mins, s.close) && burstDue(s.c.mins, day.lastBurstScan, now)) {
+      try {
+        const b = await burstStep(m, cfg, s, day, now, { acct, heldSet, tied, notes, marks });
+        acct = b.acct ?? acct;
+        pings.push(...b.pings);
+        burstInfo = { rows: b.rows, bursts: b.evs.length, pinged: b.pings.length, splits: b.splits };
+      } catch (e) { if (isRateLimit(e)) throw e; notes.push("bursts: " + String(e).slice(0, 140)); }
+    }
     // 0a) pre-market runner alerts, pmFrom (6:00 since v14) to 8:14 AM CT, at most 2 a run and pmAlertMax a morning, each with its plan: one early heads-up per big runner (NRSN ran +330% at 7:00 AM on Nov 25)
     if (s.pre && cfg.pmAlerts && s.c.mins >= cfg.pmFrom && s.c.mins < 495 && (day.pmAlerts ?? 0) < cfg.pmAlertMax) {
       try {
@@ -617,8 +726,8 @@ async function runScan(s: Session, cfg: Cfg, now: number) {
         if (!tr) {
           // Lab v13: a re-entry after an earlier trade on the ticker closed today gets fresh levels, not the morning setup's stop.
           // v14.1: in regular hours an extended-hours plan is ignored, and a plan 20%+ from his fill gets fresh levels.
-          const pf = planFor(day.armed, p.t, day.closed?.[p.t], { open: phase === "open", fill: p.avg });
-          const fresh = newTrade(p, x, pf.plan, exitOf(cfg), { mode: pf.mode, re: pf.re });
+          const pf = planFor(day.armed, p.t, day.closed?.[p.t], { open: phase === "open", fill: p.avg, now });
+          const fresh = newTrade(p, x, pf.plan, pf.mode === "burst" ? burstExit(burstCfgOf(cfg)) : exitOf(cfg), { mode: pf.mode, re: pf.re });
           if (!fresh) continue;
           tr = day.trades[p.t] = fresh;
           if (phase === "pre" || phase === "post") tr.xh = phase;
@@ -649,7 +758,7 @@ async function runScan(s: Session, cfg: Cfg, now: number) {
     day.armed = day.armed.slice(-30);
     await kvSet("day", day);
     await kvSet("rh_issue", null);
-    const counts = { held: held.length, watched: syms.length, rows: rows.length, setups: setupsFound, pings: pings.length, sent, paper };
+    const counts = { held: held.length, watched: syms.length, rows: rows.length, setups: setupsFound, pings: pings.length, sent, paper, bursts: burstInfo };
     await logRun(notes.length === 0, (s.open ? "scan" : s.pre ? "pre-market" : "after-hours") + (notes.length ? " · " + notes.join(" · ") : ""), counts);
     if (Math.random() < 0.02) { await sql`delete from ledger.runs where ts < now() - interval '7 days'`; await sql`delete from ledger.seen where at < now() - interval '3 days'`; }
     return json({ ok: true, ...counts });
@@ -674,7 +783,9 @@ async function fast(req: Request) {
   const watching = (peek.armed || []).some((a) => a.state === "armed") || Object.values(peek.trades || {}).some((t) => !t.done || !t.closeWarned);
   // The hot scan: in the first two hours (when AKAN, ALGS and JAGX made their moves) the runner scan runs every 15 seconds, not every minute.
   const hotOk = (d: Day) => cfg.hotScan && cfg.runners && s.c.mins < cfg.hotTo && canArm(cfg, s, d, now) && now - (d.lastRunnerScan ?? 0) >= 12000;
-  if (!watching && !hotOk(peek)) return json({ skipped: "nothing to watch" });
+  // v15: the burst scan rides this loop on its own cadence (15 s 8:30-9:00, 30 s to 10:30, 60 s otherwise; the minute scan covers the rest).
+  const bc = burstCfgOf(cfg), burstOk = (d: Day) => burstOn(bc, burstSessOf(s), s.c.mins, s.close) && burstDue(s.c.mins, d.lastBurstScan, now);
+  if (!watching && !hotOk(peek) && !burstOk(peek)) return json({ skipped: "nothing to watch" });
   const backoff = await kvGet("backoff_until");
   if (typeof backoff === "number" && now < backoff) return json({ skipped: "backing off" });
   if (!(await lock())) return json({ skipped: "scan running" });
@@ -686,13 +797,16 @@ async function fast(req: Request) {
     const acct = await kvGet("account");
     const paper = isPaper(acct), cash = paper ? 100 : acct?.bp ?? 0;
     const pings: Ping[] = [], notes: string[] = [], marks: Mark[] = [];
-    let hot = false;
+    let hot = false, bursts: Record<string, unknown> | null = null;
+    const heldList = (((await kvGet("positions"))?.list || []) as Pos[]).filter((p) => p.qty > 0 && !NO_CALLS.has(p.t));
+    const heldNow = new Set(heldList.map((p) => p.t)), tiedNow = tiedOf(heldList, {});
+    if (burstOk(day)) {
+      try { const b = await burstStep(m, cfg, s, day, now, { acct, heldSet: heldNow, tied: tiedNow, notes, marks }); pings.push(...b.pings); bursts = { rows: b.rows, bursts: b.evs.length, pinged: b.pings.length, splits: b.splits }; }
+      catch (e) { if (isRateLimit(e)) throw e; notes.push("bursts: " + String(e).slice(0, 140)); }
+    }
     if (hotOk(day)) {
       hot = true;
-      const pos = await kvGet("positions");
-      const heldSet = new Set(((pos?.list || []) as Pos[]).filter((p) => p.qty > 0).map((p) => p.t));
-      const heldList = ((pos?.list || []) as Pos[]).filter((p) => p.qty > 0 && !NO_CALLS.has(p.t));
-      const r = await pickSetup(m, cfg, s, day, { cash, paper, bp: acct?.bp ?? 0, heldSet: new Set(heldList.map((p) => p.t)), hmap: {}, notes, runnersOnly: true, acct, tied: tiedOf(heldList, {}), marks }, now);
+      const r = await pickSetup(m, cfg, s, day, { cash, paper, bp: acct?.bp ?? 0, heldSet: heldNow, hmap: {}, notes, runnersOnly: true, acct, tied: tiedNow, marks }, now);
       if (r.ping) pings.push(r.ping);
     }
     const armed = day.armed.filter((a) => a.state === "armed");
@@ -712,8 +826,8 @@ async function fast(req: Request) {
     const sent = pings.length ? await sendPings(pings, s.c.date) : 0;
     await flushMarks(marks);
     await kvSet("day", day);
-    if (pings.length || notes.length) await logRun(notes.length === 0, (hot ? "hot scan" : "fast check") + (notes.length ? " · " + notes.join(" · ") : ""), { watched: syms.length, pings: pings.length, sent, hot });
-    return json({ ok: true, watched: syms.length, pings: pings.length, sent, hot });
+    if (pings.length || notes.length) await logRun(notes.length === 0, (hot ? "hot scan" : "fast check") + (notes.length ? " · " + notes.join(" · ") : ""), { watched: syms.length, pings: pings.length, sent, hot, bursts });
+    return json({ ok: true, watched: syms.length, pings: pings.length, sent, hot, bursts });
   } catch (e) {
     if (isRateLimit(e)) { await kvSet("backoff_until", now + 120000); await logRun(false, "fast check rate limited, pausing 2 minutes"); }
     else if (/unauthorized|login_expired/.test(String(e))) await connIssue(e);
@@ -730,6 +844,7 @@ async function dry(url: URL) {
   await loadAccount(); // v14.1: only the setups view reads the account; without the row its portfolio read fails into notes
   const m = await mcp();
   if (url.searchParams.get("xh")) return json(await dryXh(m, cfg, url, notes));
+  if (url.searchParams.get("burst")) return json(await dryBurst(m, cfg, url, notes));
   if (url.searchParams.get("pm")) {
     const rowsPm = toRows(await m.call("preview_scan", premarketScan(cfg.runnerMinPrice)));
     let list = premarketPick(rowsPm, 5, cfg.pmMinDollarVol);
@@ -816,6 +931,25 @@ async function dryXh(m: Mcp, cfg: Cfg, url: URL, notes: string[]) {
   return out;
 }
 
+// v15 /dry?burst=1[&at=ISO]: the burst scan on current market data, judged as at that time (session, 8:35 rule, late windows), with every
+// row's verdict and the pings it would send (sized from the stored account, deduped against the stored day). Nothing sent, saved or logged.
+async function dryBurst(m: Mcp, cfg: Cfg, url: URL, notes: string[]) {
+  const atQ = url.searchParams.get("at"), at = atQ ? new Date(atQ) : new Date();
+  if (isNaN(at.getTime())) return { error: "bad at" };
+  const s = session(at), bc = burstCfgOf(cfg), bs = burstSessOf(s), now = at.getTime();
+  const acct = (await kvGet("account")) || { value: null, bp: 0 };
+  const held = (((await kvGet("positions"))?.list || []) as Pos[]).filter((p) => p.qty > 0 && !NO_CALLS.has(p.t));
+  const st: Day | null = await kvGet("day");
+  const day: Day = st && st.date === s.c.date ? JSON.parse(JSON.stringify(st)) : { date: s.c.date, armed: [], trades: {}, losses: 0, stopped: false, buys: 0, lastBuyAt: 0, prevLow: {} };
+  const b = await burstStep(m, cfg, s, day, now, { acct, heldSet: new Set(held.map((p) => p.t)), tied: tiedOf(held, {}), notes, marks: [], dry: true });
+  const ev = new Map(b.evs.map((e) => [e.x.t, e])), r3 = (v: number | null) => v === null ? null : Math.round(v * 1000) / 1000;
+  return { at: at.toISOString(), ct: `${s.c.wd} ${s.c.date} ${s.c.hm}`, session: bs, on: burstOn(bc, bs, s.c.mins, s.close), every: burstEvery(s.c.mins), burstPingsToday: day.burstN ?? 0,
+    account: { value: acct.value ?? null, bp: acct.bp ?? null, paper: isPaper(acct) }, rules: bc, rows: b.rows, splits: b.splits,
+    verdicts: b.checked.map(({ x, chk }) => { const e = ev.get(x.t); return { t: x.t, last: x.p, c1: x.c1, c6: x.c6, hi6: x.hi6, lo6: x.lo6, pct5: r3(chk.pct), volX: chk.volX === null ? null : Math.round(chk.volX * 10) / 10,
+      dollars5: x.dollars5, float: x.float ?? null, chg: x.chg, why: chk.ok ? (e?.pinged ? "would ping" : e?.reason || "qualifies") : chk.why, spread: e?.spread ?? null, plan: e?.plan ?? null }; }),
+    pings: b.pings.map((w) => w.title + " | " + w.body), notes };
+}
+
 // ---------- replay: what the current runner rules would have done on a past day (1-minute bars) ----------
 async function replay(url: URL) {
   const key = await secret("ledger_setup_key");
@@ -860,21 +994,30 @@ async function grade(url: URL) {
   const d = url.searchParams.get("d") || session().c.date;
   if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) return json({ error: "d must be YYYY-MM-DD" }, 400);
   const write = url.searchParams.get("write") === "1", cfg = await loadCfg(), xo: ExitOpts = { ...EXIT_DEFAULTS, ...exitOf(cfg) };
-  const sigs = await sql`select id, ts, t, kind, entry, stop, target, text from ledger.signals
-    where date = ${d}::date and kind in ('breakout', 'pullback') and entry is not null and stop is not null order by ts`;
+  // v15: burst pings are graded with gradeBurst (the limit within 2 minutes, then the burst exits); &bursts=1 grades every logged burst
+  // (ledger.bursts, pinged or not) from its plan, for the Lab's out-of-sample check of the rule.
+  const bursts = url.searchParams.get("bursts") === "1", bc = burstCfgOf(cfg);
+  const sigs = bursts
+    ? await sql`select id, ts, t, 'burst' as kind, (plan->>'limit')::numeric as entry, (plan->>'stop')::numeric as stop, (plan->>'target')::numeric as target, session, '' as text
+      from ledger.bursts where date = ${d}::date and plan is not null order by ts`
+    : await sql`select id, ts, t, kind, entry, stop, target, null as session, text from ledger.signals
+      where date = ${d}::date and kind in ('breakout', 'pullback', 'burst') and entry is not null and stop is not null order by ts`;
   if (!sigs.length) return json({ date: d, n: 0, rows: [] });
   const m = await mcp(), closeMins = EARLY.includes(d) ? 720 : 900, bars: Record<string, Bar[]> = {};
   const syms = [...new Set(sigs.map((x: any) => String(x.t)))];
-  for (let i = 0; i < syms.length; i += 4) Object.assign(bars, barsFrom(await m.call("get_equity_historicals", { symbols: syms.slice(i, i + 4), start_time: `${d}T08:00:00Z`, end_time: `${d}T23:00:00Z`, interval: "minute", bounds: "extended" })));
+  for (let i = 0; i < syms.length; i += 4) Object.assign(bars, barsFrom(await m.call("get_equity_historicals", { symbols: syms.slice(i, i + 4), start_time: `${d}T08:00:00Z`, end_time: new Date(Date.parse(d + "T00:00:00Z") + 86400000).toISOString().slice(0, 10) + "T01:00:00Z", interval: "minute", bounds: "extended" })));
   const rows: (PingGrade & { id: number; t: string; kind: string; at: string; runner: boolean; paper: boolean })[] = [];
   for (const x of sigs) {
     const text = String(x.text || ""), runner = /RUNNER/.test(text.split(".")[0]), at = new Date(x.ts).getTime();
-    const g = gradePing(bars[x.t] || [], { kind: x.kind, entry: Number(x.entry), stop: Number(x.stop), target: x.target === null ? null : Number(x.target), at, runner }, closeMins, xo);
+    const g = x.kind === "burst" ? gradeBurst(bars[x.t] || [], { entry: Number(x.entry), stop: Number(x.stop), at, sess: (x.session || null) as BurstSess | null }, closeMins, bc) : gradePing(bars[x.t] || [], { kind: x.kind, entry: Number(x.entry), stop: Number(x.stop), target: x.target === null ? null : Number(x.target), at, runner }, closeMins, xo);
     rows.push({ id: Number(x.id), t: x.t, kind: x.kind, at: ctNow(new Date(at)).hm, runner, paper: /^Paper /.test(text), ...g });
-    if (write && g.outcome !== "no_data") await sql`update ledger.signals set outcome = ${g.outcome}, r = ${g.r}, graded_at = now() where id = ${x.id}`;
+    if (write && g.outcome !== "no_data") {
+      if (bursts) await sql`update ledger.bursts set outcome = ${g.outcome}, r = ${g.r}, graded_at = now() where id = ${x.id}`;
+      else await sql`update ledger.signals set outcome = ${g.outcome}, r = ${g.r}, graded_at = now() where id = ${x.id}`;
+    }
   }
   const rs = rows.filter((r) => typeof r.r === "number").map((r) => r.r as number), total = rs.reduce((a, b) => a + b, 0);
-  return json({ date: d, exits: xo, written: write, n: rows.length, filled: rs.length, wins: rs.filter((r) => r > 0.05).length, losses: rs.filter((r) => r < -0.05).length,
+  return json({ date: d, exits: xo, burstExits: burstExit(bc), bursts, written: write, n: rows.length, filled: rs.length, wins: rs.filter((r) => r > 0.05).length, losses: rs.filter((r) => r < -0.05).length,
     totalR: Math.round(total * 100) / 100, avgR: rs.length ? Math.round(total / rs.length * 100) / 100 : null, worst: rs.length ? Math.min(...rs) : null, rows });
 }
 
@@ -887,7 +1030,7 @@ async function status(url: URL) {
   const runs = await sql`select ts, ok, note, counts from ledger.runs order by ts desc limit 8`;
   const sigs = await sql`select ts, t, kind, pushed, push_status from ledger.signals order by ts desc limit 8`;
   return json({ registered: !!c?.client_id, connected: !!t?.access_token, tokenExpires: t?.expires_at ? new Date(t.expires_at).toISOString() : null, refreshed: t?.refreshed ?? null, refreshNote, session: session(), account: acct ? { value: acct.value, bp: acct.bp } : null, config: await loadCfg(),
-    day: day ? { date: day.date, setupPings: day.buys, entries: day.entries ?? 0, losses: day.losses, stopped: day.stopped, armed: day.armed?.length, trades: Object.keys(day.trades || {}), pmAlerts: day.pmAlerts ?? 0 } : null, runs, signals: sigs });
+    day: day ? { date: day.date, setupPings: day.buys, entries: day.entries ?? 0, losses: day.losses, stopped: day.stopped, armed: day.armed?.length, trades: Object.keys(day.trades || {}), pmAlerts: day.pmAlerts ?? 0, burstPings: day.burstN ?? 0, lastBurstScan: day.lastBurstScan ? new Date(day.lastBurstScan).toISOString() : null } : null, runs, signals: sigs });
 }
 
 Deno.serve(async (req) => {
