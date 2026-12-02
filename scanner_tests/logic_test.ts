@@ -1315,3 +1315,12 @@ Deno.test("halal: every buy-ping kind is gated; position-management pings are no
   for (const k of ["breakout", "pullback", "pm_open", "pm_runner", "ah_runner", "burst", "triggered"]) assert(HALAL_KINDS.has(k), k);
   for (const k of ["stop", "tracking", "closeout", "target", "be_exit", "breakeven", "loss_line", "drop4", "below_prev_low", "real_stop"]) assert(!HALAL_KINDS.has(k), k);
 });
+
+Deno.test("halal: a missing key or an empty budget is rechecked hourly; a failed screen after 10 minutes", () => {
+  const now = Date.parse("2026-12-02T12:00:00Z"), ago = (h: number) => new Date(now - h * 3600000).toISOString();
+  const r = (o: Partial<HalalRow>): HalalRow => ({ t: "X", status: "unknown", source: "none", reason: null, checked_at: ago(0.5), override: false, ...o });
+  assert(halalFresh(r({ reason: "no screening key yet" }), now));
+  assert(!halalFresh(r({ reason: "no screening key yet", checked_at: ago(1.2) }), now));
+  assert(halalFresh(r({ reason: "out of checks (daily cap)" }), now));
+  assert(!halalFresh(r({ reason: "screen failed: error 500", checked_at: ago(0.25) }), now));
+});

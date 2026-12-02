@@ -782,10 +782,15 @@ async function runScan(s: Session, cfg: Cfg, now: number) {
     // 0a) pre-market runner alerts, pmFrom (6:00 since v14) to 8:14 AM CT, at most 2 a run and pmAlertMax a morning, each with its plan: one early heads-up per big runner (NRSN ran +330% at 7:00 AM on Nov 25)
     if (s.pre && cfg.pmAlerts && s.c.mins >= cfg.pmFrom && s.c.mins < 495 && (day.pmAlerts ?? 0) < cfg.pmAlertMax) {
       try {
-        const fresh: Watch[] = [];
+        const fresh: Watch[] = [], cand: Watch[] = [];
         for (const x of pmAlertPick(await pmScan(), cfg.pmAlertChg, cfg.pmAlertDollarVol)) {
-          if (fresh.length >= 2 || (day.pmAlerts ?? 0) + fresh.length >= cfg.pmAlertMax) break;
+          if (cand.length >= 8) break;
           if (heldSet.has(x.t) || openList.has(x.t) || (await isBlocked(x.t)) || (await seenGet(pmKey(today, x.t)))) continue;
+          cand.push(x);
+        }
+        if (cfg.halalGate && cand.length) await halCheck(cfg, cand.map((x) => x.t), { m, fetch: true, today }); // v16.1: one batched halal check, so the loop below adds no Robinhood calls
+        for (const x of cand) {
+          if (fresh.length >= 2 || (day.pmAlerts ?? 0) + fresh.length >= cfg.pmAlertMax) break;
           if (!(await halOk(cfg, m, today, x, "pm_runner"))) continue; // v16
           fresh.push(x);
         }
@@ -818,11 +823,16 @@ async function runScan(s: Session, cfg: Cfg, now: number) {
     // 0c) v14 after-hours runner alerts, every 2 minutes from the close until 30 minutes before after-hours ends, each with its plan
     if (s.post && cfg.ahAlerts && s.c.mins < s.close + 210 && (s.c.mins - s.close) % 2 === 0 && (day.ahAlerts ?? 0) < cfg.ahAlertMax && xhOk) {
       try {
-        const ro = runnerOpts(cfg), fresh: Watch[] = [];
+        const ro = runnerOpts(cfg), fresh: Watch[] = [], cand: Watch[] = [];
         const rowsAh = toRows(await m.call("preview_scan", ahScan({ minPrice: ro.minPrice, maxPrice: ro.maxPrice, minChg: cfg.ahAlertChg })));
         for (const x of ahAlertPick(rowsAh, { minPrice: ro.minPrice, maxPrice: ro.maxPrice, minChg: cfg.ahAlertChg, minDollarVol: cfg.ahAlertDollarVol, maxSpread: ro.maxSpread, maxSpreadLow: ro.maxSpreadLow })) {
-          if (fresh.length >= 2 || (day.ahAlerts ?? 0) + fresh.length >= cfg.ahAlertMax) break;
+          if (cand.length >= 8) break;
           if (heldSet.has(x.t) || (await isBlocked(x.t)) || (await seenGet(`${today}:${x.t}:ah_runner`))) continue;
+          cand.push(x);
+        }
+        if (cfg.halalGate && cand.length) await halCheck(cfg, cand.map((x) => x.t), { m, fetch: true, today }); // v16.1: one batched halal check
+        for (const x of cand) {
+          if (fresh.length >= 2 || (day.ahAlerts ?? 0) + fresh.length >= cfg.ahAlertMax) break;
           if (!(await halOk(cfg, m, today, x, "ah_runner"))) continue; // v16
           fresh.push(x);
         }
@@ -847,6 +857,7 @@ async function runScan(s: Session, cfg: Cfg, now: number) {
     if (trading && !day.planLoaded) {
       day.planLoaded = true;
       if (plan?.date === today && Array.isArray(plan.watch)) {
+        if (cfg.halalGate) await halCheck(cfg, plan.watch.slice(0, 6).map((w: any) => String(w?.t || "").toUpperCase()).filter(Boolean), { m, fetch: true, today }); // v16.1: one batched halal check
         for (const w of plan.watch.slice(0, 6)) {
           const t = String(w?.t || "").toUpperCase(), entry = dollars(w?.entry), stop = dollars(w?.stop), target = dollars(w?.target);
           if (!t || noCall(t) || !entry || !stop || !target || !(entry > stop) || !(target > entry) || hasDayPlan(day.armed, t)) continue; // v14.1: a pre-market plan doesn't block it

@@ -1231,13 +1231,15 @@ export function halalVeto(p: { description?: string | null; sector?: string | nu
 }
 export function halalRule(t: string): string | null { return ETFS[t] || LEVERAGED.has(t) ? "leveraged/inverse ETF (swaps and interest-bearing collateral)" : null; }
 
-// Cached verdicts: his overrides never expire; API verdicts 30 days (doubtful 7, unknown 3); a failed check (source none) 10 minutes.
+// Cached verdicts: his overrides never expire; API verdicts 30 days (doubtful 7, unknown 3). Source none: no key yet or out of checks is
+// rechecked hourly (v16.1, fewer Robinhood profile reads); a failed screen after 10 minutes.
 const HALAL_TTL_H: Record<string, number> = { halal: 720, not_halal: 720, doubtful: 168, unknown: 72 };
 export function halalFresh(r: HalalRow, now: number): boolean {
   if (r.override) return true;
   const age = (now - new Date(r.checked_at as string).getTime()) / 3600000;
   if (!Number.isFinite(age)) return false;
-  return age < (r.source === "none" ? 1 / 6 : HALAL_TTL_H[r.status] ?? 0);
+  const ttl = r.source === "none" ? (/^(no screening key|out of checks)/.test(r.reason || "") ? 1 : 1 / 6) : HALAL_TTL_H[r.status] ?? 0;
+  return age < ttl;
 }
 export function halalFromRow(r: HalalRow): HalalVerdict {
   const at = r.checked_at instanceof Date ? r.checked_at.toISOString() : r.checked_at ? String(r.checked_at) : null;
