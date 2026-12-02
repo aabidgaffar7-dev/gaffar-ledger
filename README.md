@@ -1,6 +1,6 @@
 # The Gaffar Ledger: scanner
 
-Aabid's always-on stock scanner. While the market is open it watches his Robinhood positions and the day's biggest movers (low-priced "runners", pre-market movers, and the leveraged ETFs he approved for strong market days). It applies his trading rules and sends him phone pings through ntfy: setups with entry, stop and size, triggers, and sell or stop alerts on what he holds. A nightly Lab replays and grades the pings to improve the rules (see `LAB_NOTES.md`).
+Aabid's always-on stock scanner. While the market is open it watches his Robinhood positions and the day's biggest movers (low-priced "runners", pre-market and after-hours movers, and sudden bursts). It applies his trading rules and sends him phone pings through ntfy: setups with entry, stop and size, triggers, and sell or stop alerts on what he holds. A nightly Lab replays and grades the pings to improve the rules (its notes live in the Ledger database, not in this repo).
 
 ## How it runs
 
