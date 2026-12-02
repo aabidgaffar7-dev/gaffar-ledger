@@ -1187,24 +1187,32 @@ const LEVERAGED = new Set(["TQQQ", "SQQQ", "SOXL", "SOXS", "UPRO", "SPXU", "SPXL
 const pct0 = (x: unknown) => typeof x === "number" && Number.isFinite(x) ? `${Math.round(x * 100)}%` : null;
 
 // Halal Terminal /api/screen/{symbol} -> AAOIFI verdict. Never the top-level is_compliant: it is true when ANY of its 5 methodologies passes.
+// v16.2: a failed business screen is decisive, and the AAOIFI ratios are judged on the trailing 12-month market cap when the screen has it.
+// Dec 1 calibration against his Musaffa screenshots: RETO fails on today's crashed market cap (debt 101%) but passes on the 12-month
+// average (debt 23%), and Musaffa calls it halal; JEM passes both; GLAS fails the business screen (cannabis). The trailing basis matched 3/3.
 export function parseHalalTerminal(j: any): { status: HalalStatus; reason: string } {
   if (!j || typeof j !== "object") return { status: "unknown", reason: "empty response" };
   if (j.error || j.error_message) return { status: "unknown", reason: "screen error: " + String(j.error_message || j.error).slice(0, 80) };
+  const why = (x: unknown) => String(x || "").slice(0, 120);
+  if (j.business_screen_pass === false) return { status: "not_halal", reason: why(j.business_screen_reason) || "fails the business screen" };
   const bm = j.by_methodology && typeof j.by_methodology === "object" ? j.by_methodology : {};
   const a = bm.AAOIFI ?? bm.aaoifi ?? bm.Aaoifi ?? null;
   const ms = j.methodology_summary && typeof j.methodology_summary === "object" ? j.methodology_summary : {};
   const bool = (x: unknown) => typeof x === "boolean" ? x : null;
-  const disp = String(a?.disposition ?? "").toLowerCase(), flag = bool(a?.is_compliant) ?? bool(j.aaoifi_compliant) ?? bool(ms.aaoifi) ?? bool(ms.AAOIFI);
-  const why = (x: unknown) => String(x || "").slice(0, 120);
-  if (disp === "non_compliant" || flag === false) return { status: "not_halal", reason: why(a?.reason || j.business_screen_reason || j.compliance_explanation) || "fails the AAOIFI screen" };
+  const disp = String(a?.disposition ?? "").toLowerCase();
   if (disp === "questionable") return { status: "doubtful", reason: why(a?.reason) || "AAOIFI: questionable" };
-  if (disp === "compliant" || (disp === "" && flag === true)) {
-    if (j.business_screen_pass === false) return { status: "not_halal", reason: why(j.business_screen_reason) || "fails the business screen" };
-    if (a?.mc_trailing_disagrees === true) return { status: "doubtful", reason: "passes on today's market cap but not on the trailing average" };
-    const parts = [pct0(j.debt_to_market_cap_ratio) ? `debt ${pct0(j.debt_to_market_cap_ratio)}` : "", pct0(j.cash_to_market_cap_ratio) ? `cash ${pct0(j.cash_to_market_cap_ratio)}` : ""].filter(Boolean);
-    return { status: "halal", reason: parts.length ? `${parts.join(", ")} of market cap` : "passes the AAOIFI screen" };
-  }
-  return { status: "unknown", reason: disp === "insufficient_data" || j.shariah_compliance_status === "insufficient_data" ? "not enough data to screen" : "no AAOIFI verdict" };
+  if (disp === "insufficient_data") return { status: "unknown", reason: "not enough data to screen" };
+  const flag = bool(a?.is_compliant) ?? bool(j.aaoifi_compliant) ?? bool(ms.aaoifi) ?? bool(ms.AAOIFI);
+  const cur = disp === "non_compliant" || flag === false ? false : disp === "compliant" || flag === true ? true : null;
+  const mt = a?.mc_trailing_basis && typeof a.mc_trailing_basis === "object" ? a.mc_trailing_basis : null;
+  const dis = a?.mc_trailing_disagrees;
+  const trail = bool(mt?.is_compliant) ?? (cur === null ? null : dis === true ? !cur : dis === false ? cur : null);
+  const v = trail ?? cur;
+  if (v === null) return { status: "unknown", reason: j.shariah_compliance_status === "insufficient_data" ? "not enough data to screen" : "no AAOIFI verdict" };
+  if (!v) return { status: "not_halal", reason: trail === false && cur !== false ? why(mt?.reason) || "fails AAOIFI on the trailing 12-month market cap" : why(a?.reason || mt?.reason || j.compliance_explanation) || "fails the AAOIFI screen" };
+  if (trail !== null && pct0(mt?.debt_ratio)) return { status: "halal", reason: `debt ${pct0(mt.debt_ratio)} of the 12-month average market cap` };
+  const parts = [pct0(j.debt_to_market_cap_ratio) ? `debt ${pct0(j.debt_to_market_cap_ratio)}` : "", pct0(j.cash_to_market_cap_ratio) ? `cash ${pct0(j.cash_to_market_cap_ratio)}` : ""].filter(Boolean);
+  return { status: "halal", reason: parts.length ? `${parts.join(", ")} of market cap` : "passes the AAOIFI screen" };
 }
 
 // Core-business veto from the Robinhood profile, before spending an API check. Only unambiguous primary businesses: a passing

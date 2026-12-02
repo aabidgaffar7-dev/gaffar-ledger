@@ -1245,11 +1245,33 @@ Deno.test("halal: questionable -> doubtful; insufficient data -> unknown; errors
   assertEquals(parseHalalTerminal({ methodology_summary: { aaoifi: null }, shariah_compliance_status: "insufficient_data" }).status, "unknown");
 });
 
-Deno.test("halal: AAOIFI pass is not enough when the business screen fails or the trailing market cap disagrees", () => {
+Deno.test("halal: a failed business screen, or failing on the trailing 12-month market cap, means not halal", () => {
   assertEquals(parseHalalTerminal({ business_screen_pass: false, business_screen_reason: "cannabis", by_methodology: { AAOIFI: { is_compliant: true, disposition: "compliant" } } }).status, "not_halal");
+  // v16.2: the trailing basis decides (Musaffa-aligned); when only the disagree flag is there, the trailing verdict is the opposite of today's
   const t = parseHalalTerminal({ by_methodology: { AAOIFI: { is_compliant: true, disposition: "compliant", mc_trailing_disagrees: true } } });
-  assertEquals(t.status, "doubtful");
+  assertEquals(t.status, "not_halal");
   assert(/trailing/.test(t.reason), t.reason);
+});
+
+// Real Halal Terminal responses from Dec 1 (trimmed), checked against his Musaffa screenshots: JEM halal, RETO halal, GLAS not halal.
+Deno.test("halal: v16.2 follows the trailing 12-month market cap, which matches Musaffa on RETO (today's crashed market cap says no)", () => {
+  const reto = parseHalalTerminal({ aaoifi_compliant: false, business_screen_pass: true, business_screen_reason: "Business activity is compliant.", debt_to_market_cap_ratio: 1.01, cash_to_market_cap_ratio: 0.0754,
+    by_methodology: { AAOIFI: { basis: "market_cap", reason: "debt/MC 101.4% > 30%", disposition: "non_compliant", is_compliant: false, mc_trailing_disagrees: true,
+      mc_trailing_basis: { basis: "MC12mo", reason: null, debt_ratio: 0.2312, is_compliant: true, window_months: 12 } } } });
+  assertEquals(reto.status, "halal");
+  assert(/debt 23%/.test(reto.reason) && /12-month/.test(reto.reason), reto.reason);
+  const jem = parseHalalTerminal({ aaoifi_compliant: true, business_screen_pass: true, debt_to_market_cap_ratio: 0.007129, cash_to_market_cap_ratio: 0.004385,
+    by_methodology: { AAOIFI: { basis: "market_cap", reason: null, disposition: "compliant", is_compliant: true, mc_trailing_disagrees: false,
+      mc_trailing_basis: { basis: "MC12mo", reason: null, debt_ratio: 0.005316, is_compliant: true, window_months: 12 } } } });
+  assertEquals(jem.status, "halal");
+  const spiked = parseHalalTerminal({ by_methodology: { AAOIFI: { disposition: "compliant", is_compliant: true, mc_trailing_disagrees: true,
+    mc_trailing_basis: { basis: "MC12mo", reason: "debt/MC 44% > 30%", debt_ratio: 0.44, is_compliant: false } } } });
+  assertEquals(spiked.status, "not_halal");
+  assert(/44%/.test(spiked.reason), spiked.reason);
+  const glas = parseHalalTerminal({ aaoifi_compliant: null, business_screen_pass: false, business_screen_reason: "Non-compliant business: cannabis / intoxicants", by_methodology: null, methodology_summary: null });
+  assertEquals([glas.status, glas.reason], ["not_halal", "Non-compliant business: cannabis / intoxicants"]);
+  assertEquals(parseHalalTerminal({ business_screen_pass: false, business_screen_reason: "Non-compliant sector: Financial Services" }).status, "not_halal");
+  assertEquals(parseHalalTerminal({ by_methodology: { AAOIFI: { disposition: "questionable", mc_trailing_basis: { is_compliant: true } } } }).status, "doubtful");
 });
 
 Deno.test("halal: legacy flat fields work when by_methodology is missing", () => {

@@ -427,7 +427,7 @@ async function halSave(t: string, status: HalalStatus, source: string, reason: s
 function halDetail(j: any) {
   if (!j || typeof j !== "object") return null;
   const a = j.by_methodology?.AAOIFI ?? j.by_methodology?.aaoifi ?? null;
-  return { status: j.shariah_compliance_status ?? null, aaoifi: a ? { is_compliant: a.is_compliant ?? null, disposition: a.disposition ?? null, reason: a.reason ?? null, basis: a.basis ?? null, mc_trailing_disagrees: a.mc_trailing_disagrees ?? null } : null,
+  return { status: j.shariah_compliance_status ?? null, aaoifi: a ? { is_compliant: a.is_compliant ?? null, disposition: a.disposition ?? null, reason: a.reason ?? null, basis: a.basis ?? null, mc_trailing_disagrees: a.mc_trailing_disagrees ?? null, trailing: a.mc_trailing_basis ?? null } : null,
     aaoifi_compliant: j.aaoifi_compliant ?? null, summary: j.methodology_summary ?? null, business: j.business_screen_pass ?? null, businessWhy: j.business_screen_reason ?? null,
     debt: j.debt_to_market_cap_ratio ?? null, cash: j.cash_to_market_cap_ratio ?? null, interest: j.interest_income_to_revenue_ratio ?? null, sector: j.sector ?? null, industry: j.industry ?? null,
     lastChecked: j.last_checked_at ?? null, stale: j.is_stale ?? null, quality: j.data_quality ?? null, keys: Object.keys(j).slice(0, 80) };
