@@ -1215,3 +1215,103 @@ Deno.test("Lab Nov 30 stale-price guard: an extended-hours price outside its 15-
   for (const t of ["ANT", "ANTU", "ANTC", "ANTO", "AIL"]) assert(noCall(t), t);
   assert(noCall("ANTC", "Defiance 2X ANT Long Daily ETF"));
 });
+
+// ---------- v16 halal gate (Dec 1) ----------
+import { parseHalalTerminal, halalVeto, halalRule, halalFresh, halalFromRow, halalBadge, halalBudget, HALAL_KINDS, type HalalRow } from "../scanner/logic.ts";
+
+const GLAS_DESC = "Glass House Brands, Inc. operates as an integrated cannabis company in the United States with focus on the California market and building brands to serve consumers across various segments. The company offers its cannabis products through its portfolio of brands.";
+const RETO_DESC = "ReTo Eco-Solutions, Inc. engages in the design, research and development, manufacturing, and sale of ecological and intelligent equipment. Its applications also extend to the research, development, and production of mining equipment and smart craft beer machines, ranging from solid waste treatment and mining equipment to smart craft beer sales systems.";
+
+Deno.test("halal: Halal Terminal AAOIFI compliant -> halal, with the ratios as the reason", () => {
+  const v = parseHalalTerminal({ symbol: "JEM", is_compliant: true, shariah_compliance_status: "compliant", aaoifi_compliant: true, business_screen_pass: true,
+    by_methodology: { AAOIFI: { is_compliant: true, disposition: "compliant", basis: "market_cap", mc_trailing_disagrees: false } }, debt_to_market_cap_ratio: 0.031, cash_to_market_cap_ratio: 0.12 });
+  assertEquals(v.status, "halal");
+  assert(/debt 3%/.test(v.reason) && /cash 12%/.test(v.reason), v.reason);
+});
+
+Deno.test("halal: never trusts the top-level is_compliant (true when ANY of 5 methodologies passes)", () => {
+  const v = parseHalalTerminal({ is_compliant: true, aaoifi_compliant: false,
+    by_methodology: { AAOIFI: { is_compliant: false, disposition: "non_compliant", reason: "Interest-bearing debt 45% of market cap" }, DJIM: { is_compliant: true, disposition: "compliant" } } });
+  assertEquals(v.status, "not_halal");
+  assert(/45%/.test(v.reason), v.reason);
+  assertEquals(parseHalalTerminal({ symbol: "X", is_compliant: true }).status, "unknown");
+});
+
+Deno.test("halal: questionable -> doubtful; insufficient data -> unknown; errors and empty -> unknown", () => {
+  assertEquals(parseHalalTerminal({ by_methodology: { AAOIFI: { is_compliant: null, disposition: "questionable", reason: "revenue mix unclear" } } }).status, "doubtful");
+  assertEquals(parseHalalTerminal({ shariah_compliance_status: "insufficient_data", by_methodology: { AAOIFI: { is_compliant: null, disposition: "insufficient_data" } } }).status, "unknown");
+  assertEquals(parseHalalTerminal({ error: "fundamentals unavailable" }).status, "unknown");
+  assertEquals(parseHalalTerminal(null).status, "unknown");
+  assertEquals(parseHalalTerminal({ methodology_summary: { aaoifi: null }, shariah_compliance_status: "insufficient_data" }).status, "unknown");
+});
+
+Deno.test("halal: AAOIFI pass is not enough when the business screen fails or the trailing market cap disagrees", () => {
+  assertEquals(parseHalalTerminal({ business_screen_pass: false, business_screen_reason: "cannabis", by_methodology: { AAOIFI: { is_compliant: true, disposition: "compliant" } } }).status, "not_halal");
+  const t = parseHalalTerminal({ by_methodology: { AAOIFI: { is_compliant: true, disposition: "compliant", mc_trailing_disagrees: true } } });
+  assertEquals(t.status, "doubtful");
+  assert(/trailing/.test(t.reason), t.reason);
+});
+
+Deno.test("halal: legacy flat fields work when by_methodology is missing", () => {
+  assertEquals(parseHalalTerminal({ aaoifi_compliant: true }).status, "halal");
+  assertEquals(parseHalalTerminal({ methodology_summary: { aaoifi: false } }).status, "not_halal");
+  assertEquals(parseHalalTerminal({ methodology_summary: { AAOIFI: true } }).status, "halal");
+  assertEquals(parseHalalTerminal({ by_methodology: { aaoifi: { disposition: "COMPLIANT" } } }).status, "halal");
+});
+
+Deno.test("halal: core-business veto catches GLAS (cannabis), not RETO's craft-beer machines", () => {
+  assertEquals(halalVeto({ description: GLAS_DESC, sector: "Process Industries", industry: "Agricultural Commodities/Milling" }), "cannabis");
+  assertEquals(halalVeto({ description: RETO_DESC, sector: "Non-Energy Minerals", industry: "Other Metals/Minerals" }), null);
+  assertEquals(halalVeto({ description: "Ohmyhome Ltd. engages in buying, selling, and renting real estate properties.", sector: "Finance", industry: "Real Estate Development" }), null);
+  assertEquals(halalVeto({ description: "Lichen International Ltd. engages in providing financial and taxation solutions.", sector: "Commercial Services", industry: "Miscellaneous Commercial Services" }), null);
+  assertEquals(halalVeto({ description: "707 Cayman Holdings sells apparel products and accessories for humans and pets.", sector: "Distribution Services", industry: "Wholesale Distributors" }), null);
+  assertEquals(halalVeto({ description: "A community bank.", industry: "Regional Banks" }), "conventional bank");
+  assertEquals(halalVeto({ description: "Makes bourbon.", industry: "Beverages: Alcoholic" }), "alcohol");
+  assertEquals(halalVeto({ description: "Runs casinos.", industry: "Casinos/Gaming" }), "gambling");
+  assertEquals(halalVeto({ description: "Operates an online sportsbook and iGaming platform.", industry: "Packaged Software" }), "gambling");
+  assertEquals(halalVeto({ description: "A property and casualty insurance company.", industry: "Property/Casualty Insurance" }), "conventional insurance");
+  assertEquals(halalVeto(null), null);
+});
+
+Deno.test("halal: leveraged and inverse ETFs are out by rule", () => {
+  for (const t of ["TQQQ", "SQQQ", "SOXL", "SOXS"]) assert(/leveraged/.test(halalRule(t) || ""), t);
+  assertEquals(halalRule("JEM"), null);
+});
+
+Deno.test("halal: cache freshness: overrides never expire; API verdicts 30 days; unknown 3 days; failed checks 10 minutes", () => {
+  const now = Date.parse("2026-12-02T12:00:00Z"), ago = (h: number) => new Date(now - h * 3600000).toISOString();
+  const r = (o: Partial<HalalRow>): HalalRow => ({ t: "X", status: "halal", source: "halal_terminal", reason: null, checked_at: ago(1), override: false, ...o });
+  assert(halalFresh(r({ override: true, source: "aabid_musaffa", checked_at: ago(24 * 400) }), now));
+  assert(halalFresh(r({ checked_at: ago(24 * 10) }), now));
+  assert(!halalFresh(r({ checked_at: ago(24 * 31) }), now));
+  assert(!halalFresh(r({ status: "unknown", checked_at: ago(24 * 4) }), now));
+  assert(halalFresh(r({ status: "unknown", source: "none", checked_at: ago(0.05) }), now));
+  assert(!halalFresh(r({ status: "unknown", source: "none", checked_at: ago(0.25) }), now));
+  assert(!halalFresh(r({ checked_at: "garbage" }), now));
+});
+
+Deno.test("halal: only a halal verdict passes; the badge names the source", () => {
+  const row = (o: Partial<HalalRow>): HalalRow => ({ t: "JEM", status: "halal", source: "aabid_musaffa", reason: "Musaffa HALAL (screenshot Dec 1)", checked_at: "2026-12-01T00:00:00Z", override: true, ...o });
+  const mine = halalFromRow(row({}));
+  assertEquals([mine.ok, mine.status, mine.source], [true, "halal", "aabid_musaffa"]);
+  assert(/Musaffa/.test(halalBadge(mine)), halalBadge(mine));
+  const ht = halalFromRow(row({ source: "halal_terminal", override: false, reason: "debt 3%, cash 12% of market cap" }));
+  assert(/AAOIFI/.test(halalBadge(ht)) && /debt 3%/.test(halalBadge(ht)), halalBadge(ht));
+  for (const s of ["not_halal", "doubtful", "unknown"] as const) { const v = halalFromRow(row({ status: s })); assert(!v.ok, s); assertEquals(halalBadge(v), ""); }
+});
+
+Deno.test("halal: API budget resets daily and monthly; caps and a same-day stop block calls", () => {
+  const a = halalBudget(null, "2026-12-02", 30, 95);
+  assertEquals([a.ok, a.u.n, a.u.dayN, a.u.month], [true, 0, 0, "2026-12"]);
+  assertEquals(halalBudget({ month: "2026-12", n: 50, day: "2026-12-01", dayN: 30 }, "2026-12-02", 30, 95).ok, true);
+  assertEquals(halalBudget({ month: "2026-12", n: 50, day: "2026-12-02", dayN: 30 }, "2026-12-02", 30, 95).why, "daily cap");
+  assertEquals(halalBudget({ month: "2026-12", n: 95, day: "2026-12-02", dayN: 3 }, "2026-12-02", 30, 95).why, "monthly cap");
+  assertEquals(halalBudget({ month: "2026-11", n: 95, day: "2026-11-30", dayN: 30 }, "2026-12-02", 30, 95).ok, true);
+  assertEquals(halalBudget({ month: "2026-12", n: 5, day: "2026-12-02", dayN: 1, stop: "quota" }, "2026-12-02", 30, 95).why, "quota");
+  assertEquals(halalBudget({ month: "2026-12", n: 5, day: "2026-12-01", dayN: 1, stop: "quota" }, "2026-12-02", 30, 95).ok, true);
+});
+
+Deno.test("halal: every buy-ping kind is gated; position-management pings are not", () => {
+  for (const k of ["breakout", "pullback", "pm_open", "pm_runner", "ah_runner", "burst", "triggered"]) assert(HALAL_KINDS.has(k), k);
+  for (const k of ["stop", "tracking", "closeout", "target", "be_exit", "breakeven", "loss_line", "drop4", "below_prev_low", "real_stop"]) assert(!HALAL_KINDS.has(k), k);
+});

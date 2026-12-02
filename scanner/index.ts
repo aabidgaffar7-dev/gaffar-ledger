@@ -16,7 +16,7 @@
 // get_equity_historicals and get_equity_fundamentals, nothing else. It never places orders.
 // News comes from public RSS headline feeds (Yahoo Finance, Google News); nothing is posted anywhere but his ntfy topic.
 import postgres from "npm:postgres@3.4.4";
-import { BURST_DEFAULTS, burstArmed, burstCfgOf, burstCheck, burstDedupe, burstDue, burstEvery, burstExit, burstGate, burstLogDue, burstNote, burstOn, burstPing, burstPlan, burstQuotes, burstScan, burstSessOf, burstSplit, gradeBurst, scanTotal, toBurstRows, uniqRows, type BurstCfg, type BurstCheck, type BurstPlan, type BurstRow, type BurstSess, acctFresh, armOf, clock, dayTradeHeld, hasDayPlan, heldKey, pmKey, pmOpenMarks, redact, xhArmable, type Mark, ahAlertPick, ahAlertPing, ahScan, isPaper, phaseOf, pmHours, pmOpenPing, scanDue, sizeFor, tiedOf, xhArmed, xhPlan, xhPlanText, type Tied, DEFAULT_RISK, EARLY, ETFS, EXIT_DEFAULTS, MOVERS, NO_CALLS, RUNNER_DEFAULTS, RUNNER_EXIT, ctNow, gradePing, noCall, openTradePings, planFor, type Bar, type PingGrade, parseVariants, replayAgg, replayTrades, type ExitOpts, type RunnerExit, type SimResult, armedSignals, barsFrom, classifyNews, dayTradeSignals, etfSetup, gradeOf, holdSignals, isSwing, money, newTrade, parseRss, pmAlertPick, pmAlertPing, premarketPick, premarketPing, premarketScan, quoteRows, rankScore, replaySim, replaySummary, resize, runnerCheck, runnerQualifies, runnersScan, session, setup, setupPing, sizing, toRows, trackingPing, watchScan, type Armed, type DeskExit, type News, type Ping, type Pos, type Risk, type Row, type RunnerOpts, type Setup, type Trade, type Watch } from "./logic.ts";
+import { HALAL_KINDS, halalBadge, halalBudget, halalFresh, halalFromRow, halalRule, halalVeto, parseHalalTerminal, type HalalRow, type HalalStatus, type HalalVerdict, BURST_DEFAULTS, burstArmed, burstCfgOf, burstCheck, burstDedupe, burstDue, burstEvery, burstExit, burstGate, burstLogDue, burstNote, burstOn, burstPing, burstPlan, burstQuotes, burstScan, burstSessOf, burstSplit, gradeBurst, scanTotal, toBurstRows, uniqRows, type BurstCfg, type BurstCheck, type BurstPlan, type BurstRow, type BurstSess, acctFresh, armOf, clock, dayTradeHeld, hasDayPlan, heldKey, pmKey, pmOpenMarks, redact, xhArmable, type Mark, ahAlertPick, ahAlertPing, ahScan, isPaper, phaseOf, pmHours, pmOpenPing, scanDue, sizeFor, tiedOf, xhArmed, xhPlan, xhPlanText, type Tied, DEFAULT_RISK, EARLY, ETFS, EXIT_DEFAULTS, MOVERS, NO_CALLS, RUNNER_DEFAULTS, RUNNER_EXIT, ctNow, gradePing, noCall, openTradePings, planFor, type Bar, type PingGrade, parseVariants, replayAgg, replayTrades, type ExitOpts, type RunnerExit, type SimResult, armedSignals, barsFrom, classifyNews, dayTradeSignals, etfSetup, gradeOf, holdSignals, isSwing, money, newTrade, parseRss, pmAlertPick, pmAlertPing, premarketPick, premarketPing, premarketScan, quoteRows, rankScore, replaySim, replaySummary, resize, runnerCheck, runnerQualifies, runnersScan, session, setup, setupPing, sizing, toRows, trackingPing, watchScan, type Armed, type DeskExit, type News, type Ping, type Pos, type Risk, type Row, type RunnerOpts, type Setup, type Trade, type Watch } from "./logic.ts";
 
 const sql = postgres(Deno.env.get("SUPABASE_DB_URL")!, { prepare: false, max: 1, idle_timeout: 5, connect_timeout: 10 });
 const FN = (Deno.env.get("SUPABASE_URL") ?? "").replace(/\/$/, "") + "/functions/v1/ledger";
@@ -39,7 +39,7 @@ type Cfg = Risk & BurstCfg & { lossPct: number; maxBuysPerDay: number; maxLosses
   runnerMinPrice: number; runnerMaxPrice: number; runnerMinChg: number; runnerRvol: number; runnerRotation: number; runnerSurge: number; runnerMinDollarVol: number; runnerMaxSpread: number; runnerMaxSpreadLow: number;
   pmMinDollarVol: number; pmAlerts: boolean; pmAlertChg: number; pmAlertDollarVol: number; pmAlertMax: number; hotScan: boolean; hotTo: number; maxSetupPings: number; setupGapSec: number; logCandidates: boolean;
   runnerPbStop: number; runnerBoStop: number; runnerBoMaxChg: number; runnerBeR: number; runnerPartR: number; runnerKeepR: number; runnerTrailFromR: number; runnerTrailAtr: number;
-  earlyWatch: boolean; pmFrom: number; ahAlerts: boolean; ahAlertChg: number; ahAlertDollarVol: number; ahAlertMax: number; xhRiskMult: number };
+  earlyWatch: boolean; pmFrom: number; ahAlerts: boolean; ahAlertChg: number; ahAlertDollarVol: number; ahAlertMax: number; xhRiskMult: number; halalGate: boolean; halalMaxDay: number; halalMaxMonth: number };
 // His rules from Nov 24 2026: bigger positions on the best setups, sized from cash only (no margin borrowing).
 // v10 (Nov 25): runners down to $0.50 with a three-way volume test, pre-market alerts, a hot scan in the first two hours,
 // and the daily cap counts his actual entries, not pings. Every threshold is tunable through ledger.kv 'config'.
@@ -54,7 +54,10 @@ const CFG_DEFAULTS: Cfg = { ...DEFAULT_RISK, ...BURST_DEFAULTS, lossPct: 8, maxB
   runnerPbStop: 0.8, runnerBoStop: 2.5, runnerBoMaxChg: 0, runnerBeR: RUNNER_EXIT.be, runnerPartR: RUNNER_EXIT.part, runnerKeepR: RUNNER_EXIT.keep, runnerTrailFromR: RUNNER_EXIT.trailFrom, runnerTrailAtr: RUNNER_EXIT.trailAtr,
   // v14 (Nov 29): early watch, pre-market from pmFrom (6:00 AM CT), after-hours alerts. xhRiskMult is HIS rule (extended-hours trades at
   // half his normal risk), not a Lab knob: never change it.
-  earlyWatch: true, pmFrom: 360, ahAlerts: true, ahAlertChg: 0.2, ahAlertDollarVol: 1_000_000, ahAlertMax: 6, xhRiskMult: 0.5 };
+  earlyWatch: true, pmFrom: 360, ahAlerts: true, ahAlertChg: 0.2, ahAlertDollarVol: 1_000_000, ahAlertMax: 6, xhRiskMult: 0.5,
+  // v16 (Dec 1): HIS rule: only Shariah-compliant (halal) stocks get buy pings, so halalGate stays on. The caps limit Halal Terminal
+  // checks a day and a month (the free tier is 500 tokens = 100 screens a month; raise them if he upgrades).
+  halalGate: true, halalMaxDay: 25, halalMaxMonth: 95 };
 async function loadCfg(): Promise<Cfg> { return { ...CFG_DEFAULTS, ...((await kvGet("config")) || {}) }; }
 function runnerOpts(c: Cfg): RunnerOpts {
   return { minPrice: c.runnerMinPrice, maxPrice: c.runnerMaxPrice, minChg: c.runnerMinChg, rvol: c.runnerRvol, rotation: c.runnerRotation, surge: c.runnerSurge, minDollarVol: c.runnerMinDollarVol, maxSpread: c.runnerMaxSpread, maxSpreadLow: c.runnerMaxSpreadLow,
@@ -339,7 +342,23 @@ async function findSetups(c: Ctx): Promise<{ list: Setup[]; log: Cand[] }> {
   // One candidate per ticker (a runner can also show up in the movers scan): keep the stronger read.
   const best = new Map<string, Setup>();
   for (const s of cands) { const o = best.get(s.t); if (!o || s.score > o.score) best.set(s.t, s); }
-  const top = [...best.values()].sort((a, b) => b.score - a.score).slice(0, 3);
+  // v16: the halal gate before ranking, so a non-halal or unverified name never takes one of the three slots
+  let pool = [...best.values()];
+  if (arm && c.cfg.halalGate && pool.length) {
+    const hv = await halCheck(c.cfg, pool.map((s) => s.t), { m: c.m, fetch: true, today: c.today });
+    const kept: Setup[] = [];
+    for (const s of pool) {
+      const v = hv.get(s.t) ?? halUnknown(s.t, "no verdict");
+      if (v.ok) { kept.push(s); continue; }
+      const code = "halal_" + v.status;
+      let hit = false;
+      for (const l of log) if (l.t === s.t) { l.reason = code; l.info = { ...l.info, halal: v.reason }; hit = true; }
+      if (!hit) log.push({ t: s.t, p: s.p, chg: s.chg, reason: code, info: { halal: v.reason, mode: s.mode } });
+      await halBlock(c.today, s.t, "setup", v, s.p);
+    }
+    pool = kept;
+  }
+  const top = pool.sort((a, b) => b.score - a.score).slice(0, 3);
   if (arm && c.cfg.news) await enrich(top.filter((s) => s.mode !== "etf"), c.notes);
   for (const s of top) if (s.deal) for (const l of log) if (l.t === s.t) l.reason = "deal";
   const list = top.filter((s) => !s.deal).map((s) => { const g = gradeOf(s), sz = sizing(g, c.cash, rk); return { ...resize(s, sz.risk, sz.cap), grade: g }; })
@@ -388,8 +407,128 @@ async function pickSetup(m: Mcp, cfg: Cfg, s: Session, day: Day, ctx: Pick, now:
   return { ping: setupPing(b, z.paper, acc.bp ?? 0), found: list.length };
 }
 
+// ---------- v16 halal gate (Dec 1): his rule: only Shariah-compliant stocks get buy pings ----------
+// One verdict per ticker per run (HV), backed by ledger.compliance. Order: gate off > his Musaffa override > leveraged-ETF rule > fresh
+// cached verdict > (fetch only) core-business veto from the Robinhood profile > Halal Terminal's AAOIFI screen > unknown. Only "halal"
+// passes. Nothing here reads Musaffa: their terms forbid automated access. The API key lives in vault 'halal_terminal_key'.
+const HV = new Map<string, HalalVerdict>();
+let halNotes: string[] = [];
+const halUnknown = (t: string, reason: string): HalalVerdict => ({ t, status: "unknown", source: "none", reason, ok: false, checkedAt: null });
+const isDay = (d: string) => /^\d{4}-\d{2}-\d{2}$/.test(d);
+async function halSave(t: string, status: HalalStatus, source: string, reason: string, detail: unknown) {
+  try {
+    await sql`insert into ledger.compliance (t, status, source, reason, detail, override, checked_at, updated_at)
+      values (${t}, ${status}, ${source}, ${reason.slice(0, 300)}, ${detail === null ? null : sql.json(detail as any)}, false, now(), now())
+      on conflict (t) do update set status = excluded.status, source = excluded.source, reason = excluded.reason,
+        detail = coalesce(excluded.detail, ledger.compliance.detail), checked_at = now(), updated_at = now() where not ledger.compliance.override`;
+  } catch (e) { halNotes.push("halal save: " + String(e).slice(0, 100)); }
+}
+// The fields worth keeping from a screen, plus its key list, so a changed response shape shows up without a redeploy.
+function halDetail(j: any) {
+  if (!j || typeof j !== "object") return null;
+  const a = j.by_methodology?.AAOIFI ?? j.by_methodology?.aaoifi ?? null;
+  return { status: j.shariah_compliance_status ?? null, aaoifi: a ? { is_compliant: a.is_compliant ?? null, disposition: a.disposition ?? null, reason: a.reason ?? null, basis: a.basis ?? null, mc_trailing_disagrees: a.mc_trailing_disagrees ?? null } : null,
+    aaoifi_compliant: j.aaoifi_compliant ?? null, summary: j.methodology_summary ?? null, business: j.business_screen_pass ?? null, businessWhy: j.business_screen_reason ?? null,
+    debt: j.debt_to_market_cap_ratio ?? null, cash: j.cash_to_market_cap_ratio ?? null, interest: j.interest_income_to_revenue_ratio ?? null, sector: j.sector ?? null, industry: j.industry ?? null,
+    lastChecked: j.last_checked_at ?? null, stale: j.is_stale ?? null, quality: j.data_quality ?? null, keys: Object.keys(j).slice(0, 80) };
+}
+async function htScreen(t: string, key: string): Promise<{ code: number; j: any }> {
+  try {
+    const r = await fetch("https://api.halalterminal.com/api/screen/" + encodeURIComponent(t), { method: "POST", headers: { "X-API-Key": key, accept: "application/json" }, signal: AbortSignal.timeout(9000) });
+    let j: any = null;
+    try { j = await r.json(); } catch (_) { /* not JSON */ }
+    return { code: r.status, j };
+  } catch (e) { return { code: 0, j: { error: String(e).slice(0, 80) } }; }
+}
+// Verdicts for these tickers. fetch=false reads rules and the cache only (log-only bursts and the send check never spend API checks).
+async function halCheck(cfg: Cfg, ts: string[], o: { m?: Mcp | null; fetch?: boolean; today?: string } = {}): Promise<Map<string, HalalVerdict>> {
+  const out = new Map<string, HalalVerdict>(), now = Date.now();
+  const want = [...new Set(ts.map((t) => String(t || "").toUpperCase()).filter(Boolean))];
+  if (!cfg.halalGate) { for (const t of want) out.set(t, { t, status: "halal", source: "gate_off", reason: "", ok: true, checkedAt: null }); return out; }
+  const need = want.filter((t) => { const v = HV.get(t); if (v) out.set(t, v); return !v; });
+  if (!need.length) return out;
+  const rows = new Map<string, HalalRow>((await sql`select t, status, source, reason, checked_at, override from ledger.compliance where t = any(${need})`).map((r: any) => [String(r.t), r as HalalRow]));
+  const miss: string[] = [];
+  for (const t of need) {
+    const r = rows.get(t), rule = halalRule(t);
+    const v: HalalVerdict | null = r?.override ? halalFromRow(r) : rule ? { t, status: "not_halal", source: "ledger_rule", reason: rule, ok: false, checkedAt: null } : r && halalFresh(r, now) ? halalFromRow(r) : null;
+    if (v) { HV.set(t, v); out.set(t, v); } else miss.push(t);
+  }
+  if (!miss.length) return out;
+  if (!o.fetch) { for (const t of miss) out.set(t, halUnknown(t, rows.get(t) ? "verdict out of date" : "not checked yet")); return out; }
+  const prof: Record<string, any> = {};
+  if (o.m) {
+    try { for (let i = 0; i < miss.length; i += 20) for (const r of (await o.m.call("get_equity_fundamentals", { symbols: miss.slice(i, i + 20) }))?.data?.results || []) prof[String(r.symbol || "").toUpperCase()] = r; }
+    catch (e) { if (isRateLimit(e)) throw e; halNotes.push("halal profile: " + String(e).slice(0, 80)); }
+  }
+  const key = await secret("halal_terminal_key"), today = o.today && isDay(o.today) ? o.today : session().c.date;
+  let b = halalBudget(await kvGet("halal_usage"), today, cfg.halalMaxDay, cfg.halalMaxMonth), spent = false;
+  for (const t of miss) {
+    const p = prof[t], veto = halalVeto(p ? { description: p.description, sector: p.sector, industry: p.industry } : null), at = new Date().toISOString();
+    let v: HalalVerdict;
+    if (veto) { v = { t, status: "not_halal", source: "ledger_rule", reason: "core business: " + veto, ok: false, checkedAt: at }; await halSave(t, v.status, v.source, v.reason, { industry: p?.industry ?? null, sector: p?.sector ?? null }); }
+    else if (!key || !b.ok) { v = halUnknown(t, !key ? "no screening key yet" : "out of checks (" + b.why + ")"); await halSave(t, "unknown", "none", v.reason, null); }
+    else {
+      const r = await htScreen(t, key);
+      b.u.n++; b.u.dayN++; spent = true;
+      if (r.code === 200) { const z = parseHalalTerminal(r.j); v = { t, status: z.status, source: "halal_terminal", reason: z.reason, ok: z.status === "halal", checkedAt: at }; await halSave(t, z.status, "halal_terminal", z.reason, halDetail(r.j)); }
+      else if (r.code === 404) { v = { t, status: "unknown", source: "halal_terminal", reason: "not covered by the screen", ok: false, checkedAt: at }; await halSave(t, "unknown", "halal_terminal", v.reason, null); }
+      else {
+        const why = r.code === 429 ? "quota" : r.code === 401 || r.code === 403 ? "key" : "error " + r.code;
+        if (why === "quota" || why === "key") b.u.stop = why;
+        v = halUnknown(t, "screen failed: " + why);
+        await halSave(t, "unknown", "none", v.reason, { code: r.code, detail: r.j ? JSON.stringify(r.j).slice(0, 300) : null });
+      }
+      b = halalBudget(b.u, today, cfg.halalMaxDay, cfg.halalMaxMonth);
+    }
+    HV.set(t, v); out.set(t, v);
+  }
+  if (spent) await kvSet("halal_usage", b.u);
+  return out;
+}
+// A held-back buy ping: logged once per day, ticker and kind (the Closing Bell lists them). The first block of the day caused by
+// missing or failing checks also pings him once, so a quiet scanner never looks like a broken one.
+async function halBlock(today: string, t: string, kind: string, v: HalalVerdict, p: number | null) {
+  if (!isDay(today)) return;
+  try {
+    await sql`insert into ledger.halal_blocks (date, t, kind, status, source, reason, p) values (${today}, ${t}, ${kind}, ${v.status}, ${v.source}, ${v.reason.slice(0, 200)}, ${p})
+      on conflict (date, t, kind) do update set last_ts = now(), n = ledger.halal_blocks.n + 1, status = excluded.status, source = excluded.source, reason = excluded.reason, p = coalesce(excluded.p, ledger.halal_blocks.p)`;
+  } catch (e) { halNotes.push("halal block log: " + String(e).slice(0, 80)); }
+  const nokey = v.reason.startsWith("no screening key"), down = v.reason.startsWith("screen failed") || v.reason.startsWith("out of checks");
+  if (!nokey && !down) return;
+  const k = `${today}:halal:${nokey ? "nokey" : "down"}`;
+  if (await seenGet(k)) return;
+  await seenSet(k, { t, reason: v.reason });
+  await push(nokey
+    ? { title: "Halal gate held a buy ping", body: `${t} would have pinged, but automatic halal checks aren't set up yet, so only stocks you've verified on Musaffa can ping. Send Claude the Halal Terminal key to turn checks on.`, priority: 3, tags: ["shield"] }
+    : { title: "Halal checks are failing", body: `${t}: ${v.reason}. Buy pings for unverified stocks are on hold until checks work again. Tell Claude.`, priority: 4, tags: ["warning"] });
+}
+// Keep only halal-verified names, logging the rest; halOk is the one-name version for loops.
+async function halKeep<T extends { t: string; p?: number | null }>(cfg: Cfg, m: Mcp | null, today: string, list: T[], kind: string): Promise<T[]> {
+  if (!cfg.halalGate || !list.length) return list;
+  const hv = await halCheck(cfg, list.map((x) => x.t), { m, fetch: true, today });
+  const keep: T[] = [];
+  for (const x of list) { const v = hv.get(x.t.toUpperCase()) ?? halUnknown(x.t, "no verdict"); if (v.ok) keep.push(x); else await halBlock(today, x.t, kind, v, x.p ?? null); }
+  return keep;
+}
+async function halOk(cfg: Cfg, m: Mcp | null, today: string, x: { t: string; p?: number | null }, kind: string): Promise<boolean> { return (await halKeep(cfg, m, today, [x], kind)).length > 0; }
+
 // ---------- sending pings (both the minute scan and the 15-second checks) ----------
-async function sendPings(pings: Ping[], today: string): Promise<number> {
+async function sendPings(pings: Ping[], today: string, cfg: Cfg): Promise<number> {
+  // v16: one last halal check right before sending (his idea): a buy ping without a halal verdict never goes out; a halal one carries the badge
+  if (cfg.halalGate) {
+    const buy = pings.filter((w) => HALAL_KINDS.has(w.kind) && w.t);
+    const hv = buy.length ? await halCheck(cfg, buy.map((w) => w.t), { fetch: false, today }) : new Map<string, HalalVerdict>();
+    const keep: Ping[] = [];
+    for (const w of pings) {
+      if (!HALAL_KINDS.has(w.kind) || !w.t) { keep.push(w); continue; }
+      const v = hv.get(w.t.toUpperCase()) ?? halUnknown(w.t, "no verdict");
+      if (!v.ok) { halNotes.push(`halal send check held ${w.kind} ${w.t}`); await halBlock(today, w.t, w.kind + "_send", v, w.price ?? null); continue; }
+      const badge = w.kind === "pm_open" ? "" : halalBadge(v);
+      keep.push(badge ? { ...w, body: `${w.body}\n${badge}` } : w);
+    }
+    pings = keep;
+  }
   pings.sort((a, b) => b.priority - a.priority);
   let sent = 0;
   for (const [i, w] of pings.entries()) {
@@ -433,9 +572,13 @@ async function burstStep(m: Mcp, cfg: Cfg, s: Session, day: Day, now: number, ct
   const passes = out.checked.filter((z) => z.chk.ok).sort((a, b) => (b.chk.volX ?? 0) - (a.chk.volX ?? 0) || (b.chk.dollars ?? 0) - (a.chk.dollars ?? 0));
   const blocked = passes.length ? new Set((await sql`select split_part(key, ':', 2) as t from ledger.seen where key like ${today + ":%:blocked"}`).map((r: any) => String(r.t))) : new Set<string>();
   const room = Math.max(0, bc.burstMax - (day.burstN ?? 0)), perTick = Math.max(0, Math.round(bc.burstPerTick)), live: BurstEv[] = [];
+  // v16: halal verdicts before the room and per-tick slots; only a tick that could ping spends API checks (log-only sessions read the cache)
+  const hvB = cfg.halalGate && passes.length ? await halCheck(cfg, passes.map((z) => z.x.t), { m, fetch: !burstGate(bs, mins, day, cfg.maxBuysPerDay, bc), today }) : null;
   for (const { x, chk } of passes) {
     const g = burstGate(bs, mins, day, cfg.maxBuysPerDay, bc), d = burstDedupe(day, x.t, now, x.c1 as number, bc, ctx.heldSet);
     let reason = blocked.has(x.t) ? "blocked" : g ?? (d.ok ? "" : d.why === "cap" ? "cap" : "dupe_" + d.why);
+    const hb = hvB ? hvB.get(x.t) ?? halUnknown(x.t, "no verdict") : null;
+    if (!reason && hb && !hb.ok) { reason = "halal_" + hb.status; if (!ctx.dry) await halBlock(today, x.t, "burst", hb, x.c1); }
     if (!reason && live.length >= room) reason = "cap";
     else if (!reason && live.length >= perTick) reason = "per_tick";
     const ev: BurstEv = { x, chk, reason, pinged: false, plan: null, spread: null };
@@ -554,6 +697,7 @@ async function runScan(s: Session, cfg: Cfg, now: number) {
   let m: Mcp;
   try { m = await mcp(); } catch (e) { await connIssue(e); return json({ error: String(e) }); }
   const today = s.c.date, notes: string[] = [];
+  HV.clear(); halNotes = [];
   if (s.early) return await earlyWatch(m, cfg, s);
   try {
     let pos = await kvGet("positions");
@@ -610,11 +754,13 @@ async function runScan(s: Session, cfg: Cfg, now: number) {
       try {
         let list: Watch[] = [];
         for (const x of premarketPick(await pmScan(), 8, cfg.pmMinDollarVol)) if (!heldSet.has(x.t) && !(await isBlocked(x.t))) list.push(x);
+        list = await halKeep(cfg, m, today, list, "pm_open"); // v16: halal-verified names only
         if (cfg.news) await enrich(list, notes);
         list = list.filter((x) => !x.deal).slice(0, 5);
         if (list.length) {
           const top = list[0], plan = xhOk && !top.dilution ? await planOf(top, "pre") : null;
           const w = pmOpenPing(list, plan?.pl ?? null, plan?.txt ?? null);
+          if (w && cfg.halalGate) w.body += "\n✅ Every name here passed the halal check.";
           if (w) pings.push(w);
           if (plan && xhArmable(plan.pl)) day.armed.push(xhArmed(plan.pl, now)); // v14.1: never a 0-share plan
           openList = new Set(list.map((x) => x.t));
@@ -640,6 +786,7 @@ async function runScan(s: Session, cfg: Cfg, now: number) {
         for (const x of pmAlertPick(await pmScan(), cfg.pmAlertChg, cfg.pmAlertDollarVol)) {
           if (fresh.length >= 2 || (day.pmAlerts ?? 0) + fresh.length >= cfg.pmAlertMax) break;
           if (heldSet.has(x.t) || openList.has(x.t) || (await isBlocked(x.t)) || (await seenGet(pmKey(today, x.t)))) continue;
+          if (!(await halOk(cfg, m, today, x, "pm_runner"))) continue; // v16
           fresh.push(x);
         }
         if (cfg.news) await enrich(fresh, notes);
@@ -656,10 +803,15 @@ async function runScan(s: Session, cfg: Cfg, now: number) {
     // 0b) the pre-market runner list, once a day at 8:20 AM CT (retried at 8:25 if that run fails)
     if (s.pre && s.c.mins >= 500 && cfg.premarket && !(await seenGet(`${today}:premarket:list`))) {
       try {
-        let list = premarketPick(toRows(await m.call("preview_scan", premarketScan(cfg.runnerMinPrice))), 5, cfg.pmMinDollarVol);
+        const raw = premarketPick(toRows(await m.call("preview_scan", premarketScan(cfg.runnerMinPrice))), cfg.halalGate ? 8 : 5, cfg.pmMinDollarVol);
+        const halList = await halKeep(cfg, m, today, raw, "premarket"); // v16: halal-verified names only
+        let list = halList;
         if (cfg.news) await enrich(list, notes);
         list = list.filter((x) => !x.deal).slice(0, 3);
-        pings.push(premarketPing(list));
+        const pw = premarketPing(list);
+        if (cfg.halalGate && list.length) pw.body += "\n✅ Every name here passed the halal check.";
+        else if (cfg.halalGate && raw.length && !halList.length) { pw.title = "Pre-market: no halal-verified runners yet"; pw.body = `${raw.length} stocks are moving pre-market, but none passed the halal check or none are verified yet. I'll keep scanning after 8:35.`; }
+        pings.push(pw);
         marks.push([`${today}:premarket:list`, { n: list.length, t: list.map((x) => x.t) }]);
       } catch (e) { if (isRateLimit(e)) throw e; notes.push("pre-market list: " + String(e).slice(0, 140)); }
     }
@@ -671,6 +823,7 @@ async function runScan(s: Session, cfg: Cfg, now: number) {
         for (const x of ahAlertPick(rowsAh, { minPrice: ro.minPrice, maxPrice: ro.maxPrice, minChg: cfg.ahAlertChg, minDollarVol: cfg.ahAlertDollarVol, maxSpread: ro.maxSpread, maxSpreadLow: ro.maxSpreadLow })) {
           if (fresh.length >= 2 || (day.ahAlerts ?? 0) + fresh.length >= cfg.ahAlertMax) break;
           if (heldSet.has(x.t) || (await isBlocked(x.t)) || (await seenGet(`${today}:${x.t}:ah_runner`))) continue;
+          if (!(await halOk(cfg, m, today, x, "ah_runner"))) continue; // v16
           fresh.push(x);
         }
         if (cfg.news) await enrich(fresh, notes);
@@ -697,6 +850,7 @@ async function runScan(s: Session, cfg: Cfg, now: number) {
         for (const w of plan.watch.slice(0, 6)) {
           const t = String(w?.t || "").toUpperCase(), entry = dollars(w?.entry), stop = dollars(w?.stop), target = dollars(w?.target);
           if (!t || noCall(t) || !entry || !stop || !target || !(entry > stop) || !(target > entry) || hasDayPlan(day.armed, t)) continue; // v14.1: a pre-market plan doesn't block it
+          if (!(await halOk(cfg, m, today, { t, p: entry }, "desk_plan"))) continue; // v16: the desk's picks pass the same halal gate
           const kind = w?.kind === "pullback" ? "pullback" : "breakout";
           let sh = szB.risk / (entry - stop); if (sh * entry > szB.cap) sh = szB.cap / entry;
           day.armed.push({ t, kind, entry, stop, target, at: now, state: kind === "breakout" ? "armed" : "triggered", paper, mode: "std", risk: sh * (entry - stop), dollars: sh * entry, shares: sh });
@@ -753,11 +907,12 @@ async function runScan(s: Session, cfg: Cfg, now: number) {
       if (r.ping) pings.push(r.ping);
     }
     // 5) send the most urgent first, at most 5 a minute; everything is logged for the closing-bell grading
-    const sent = await sendPings(pings, today);
+    const sent = await sendPings(pings, today, cfg);
     await flushMarks(marks); // v14.1: only now are the one-shot pings done for the day
     day.armed = day.armed.slice(-30);
     await kvSet("day", day);
     await kvSet("rh_issue", null);
+    notes.push(...halNotes.splice(0));
     const counts = { held: held.length, watched: syms.length, rows: rows.length, setups: setupsFound, pings: pings.length, sent, paper, bursts: burstInfo };
     await logRun(notes.length === 0, (s.open ? "scan" : s.pre ? "pre-market" : "after-hours") + (notes.length ? " · " + notes.join(" · ") : ""), counts);
     if (Math.random() < 0.02) { await sql`delete from ledger.runs where ts < now() - interval '7 days'`; await sql`delete from ledger.seen where at < now() - interval '3 days'`; }
@@ -778,6 +933,7 @@ async function fast(req: Request) {
   if (!s.open && !s.pre && !s.post) return json({ skipped: "market closed" });
   const cfg = await loadCfg();
   if (!cfg.enabled || !cfg.fast) return json({ skipped: "disabled" });
+  HV.clear(); halNotes = [];
   const peek: Day = await kvGet("day");
   if (!peek || peek.date !== s.c.date) return json({ skipped: "no scan yet today" });
   const watching = (peek.armed || []).some((a) => a.state === "armed") || Object.values(peek.trades || {}).some((t) => !t.done || !t.closeWarned);
@@ -823,7 +979,8 @@ async function fast(req: Request) {
       const xo = { phase: (s.open ? "open" : s.pre ? "pre" : "post") as "pre" | "open" | "post", postEnd: s.postEnd };
       for (const tr of trades) for (const w of dayTradeSignals(tr, qmap[tr.t], s.c.mins, s.close, xo)) { if (w.kind === "stop") day.losses++; pings.push(w); }
     }
-    const sent = pings.length ? await sendPings(pings, s.c.date) : 0;
+    const sent = pings.length ? await sendPings(pings, s.c.date, cfg) : 0;
+    notes.push(...halNotes.splice(0));
     await flushMarks(marks);
     await kvSet("day", day);
     if (pings.length || notes.length) await logRun(notes.length === 0, (hot ? "hot scan" : "fast check") + (notes.length ? " · " + notes.join(" · ") : ""), { watched: syms.length, pings: pings.length, sent, hot, bursts });
@@ -843,6 +1000,15 @@ async function dry(url: URL) {
   const cfg = await loadCfg(), notes: string[] = [];
   await loadAccount(); // v14.1: only the setups view reads the account; without the row its portfolio read fails into notes
   const m = await mcp();
+  HV.clear(); halNotes = [];
+  // v16 /dry?halal=JEM,GLAS[&fetch=0]: the halal verdicts the gate would use now (fetch=0: rules and cache only, no API checks)
+  if (url.searchParams.get("halal")) {
+    const ts = String(url.searchParams.get("halal")).split(",").map((t) => t.trim().toUpperCase()).filter((t) => /^[A-Z.]{1,8}$/.test(t)).slice(0, 10);
+    const hv = await halCheck(cfg, ts, { m, fetch: url.searchParams.get("fetch") !== "0", today: session().c.date });
+    const rows = ts.length ? await sql`select t, status, source, reason, detail, override, checked_at from ledger.compliance where t = any(${ts})` : [];
+    return json({ gate: cfg.halalGate, key: !!(await secret("halal_terminal_key")), usage: await kvGet("halal_usage"), caps: { day: cfg.halalMaxDay, month: cfg.halalMaxMonth },
+      verdicts: [...hv.values()].map((v) => ({ ...v, badge: halalBadge(v) })), rows, notes: halNotes });
+  }
   if (url.searchParams.get("xh")) return json(await dryXh(m, cfg, url, notes));
   if (url.searchParams.get("burst")) return json(await dryBurst(m, cfg, url, notes));
   if (url.searchParams.get("pm")) {

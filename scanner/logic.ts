@@ -1172,3 +1172,89 @@ export function gradeBurst(bars: Bar[], g: { entry: number; stop: number; at: nu
   if (tr) return done(bars[bars.length - 1], bars[bars.length - 1].c, "end of data");
   return { outcome: "no_fill", r: null, why: "no bars after the signal" };
 }
+
+// ---------- v16 halal gate (Dec 1): Aabid only trades Shariah-compliant stocks, so every buy ping needs a halal verdict first ----------
+// Sources, strongest first: his own Musaffa checks (overrides, never expire) > the leveraged-ETF rule and the core-business veto >
+// Halal Terminal's AAOIFI screen (the standard Musaffa follows). Anything short of a clear halal verdict (not halal, doubtful, unknown,
+// no key, API down, out of checks) blocks the ping. Musaffa's terms forbid automated access, so nothing here touches Musaffa.
+export type HalalStatus = "halal" | "not_halal" | "doubtful" | "unknown";
+export type HalalVerdict = { t: string; status: HalalStatus; source: string; reason: string; ok: boolean; checkedAt: string | null };
+export type HalalRow = { t: string; status: HalalStatus; source: string; reason: string | null; checked_at: string | Date; override: boolean };
+export type HalalUsage = { month: string; n: number; day: string; dayN: number; stop?: string | null };
+// Buy pings are gated; stop, sell and tracking pings on what he already holds always go out.
+export const HALAL_KINDS = new Set(["breakout", "pullback", "pm_open", "pm_runner", "ah_runner", "burst", "triggered"]);
+const LEVERAGED = new Set(["TQQQ", "SQQQ", "SOXL", "SOXS", "UPRO", "SPXU", "SPXL", "SPXS", "SSO", "SDS", "QLD", "QID", "TNA", "TZA", "LABU", "LABD", "TECL", "TECS", "FAS", "FAZ", "NUGT", "DUST", "UVXY", "SVXY", "TSLL", "NVDL", "NVDU", "CONL", "MSTU", "MSTX"]);
+const pct0 = (x: unknown) => typeof x === "number" && Number.isFinite(x) ? `${Math.round(x * 100)}%` : null;
+
+// Halal Terminal /api/screen/{symbol} -> AAOIFI verdict. Never the top-level is_compliant: it is true when ANY of its 5 methodologies passes.
+export function parseHalalTerminal(j: any): { status: HalalStatus; reason: string } {
+  if (!j || typeof j !== "object") return { status: "unknown", reason: "empty response" };
+  if (j.error || j.error_message) return { status: "unknown", reason: "screen error: " + String(j.error_message || j.error).slice(0, 80) };
+  const bm = j.by_methodology && typeof j.by_methodology === "object" ? j.by_methodology : {};
+  const a = bm.AAOIFI ?? bm.aaoifi ?? bm.Aaoifi ?? null;
+  const ms = j.methodology_summary && typeof j.methodology_summary === "object" ? j.methodology_summary : {};
+  const bool = (x: unknown) => typeof x === "boolean" ? x : null;
+  const disp = String(a?.disposition ?? "").toLowerCase(), flag = bool(a?.is_compliant) ?? bool(j.aaoifi_compliant) ?? bool(ms.aaoifi) ?? bool(ms.AAOIFI);
+  const why = (x: unknown) => String(x || "").slice(0, 120);
+  if (disp === "non_compliant" || flag === false) return { status: "not_halal", reason: why(a?.reason || j.business_screen_reason || j.compliance_explanation) || "fails the AAOIFI screen" };
+  if (disp === "questionable") return { status: "doubtful", reason: why(a?.reason) || "AAOIFI: questionable" };
+  if (disp === "compliant" || (disp === "" && flag === true)) {
+    if (j.business_screen_pass === false) return { status: "not_halal", reason: why(j.business_screen_reason) || "fails the business screen" };
+    if (a?.mc_trailing_disagrees === true) return { status: "doubtful", reason: "passes on today's market cap but not on the trailing average" };
+    const parts = [pct0(j.debt_to_market_cap_ratio) ? `debt ${pct0(j.debt_to_market_cap_ratio)}` : "", pct0(j.cash_to_market_cap_ratio) ? `cash ${pct0(j.cash_to_market_cap_ratio)}` : ""].filter(Boolean);
+    return { status: "halal", reason: parts.length ? `${parts.join(", ")} of market cap` : "passes the AAOIFI screen" };
+  }
+  return { status: "unknown", reason: disp === "insufficient_data" || j.shariah_compliance_status === "insufficient_data" ? "not enough data to screen" : "no AAOIFI verdict" };
+}
+
+// Core-business veto from the Robinhood profile, before spending an API check. Only unambiguous primary businesses: a passing
+// mention doesn't count (RETO's craft-beer machines are halal per Musaffa; AAOIFI allows under 5% impermissible revenue).
+const VETO_INDUSTRY: Record<string, string> = {
+  "Major Banks": "conventional bank", "Regional Banks": "conventional bank", "Savings Banks": "conventional bank",
+  "Life/Health Insurance": "conventional insurance", "Multi-Line Insurance": "conventional insurance", "Property/Casualty Insurance": "conventional insurance", "Specialty Insurance": "conventional insurance",
+  "Beverages: Alcoholic": "alcohol", "Tobacco": "tobacco", "Casinos/Gaming": "gambling",
+};
+const CANNA = "(?:cannabis|marijuana)", CANNA_BIZ = "(?:company|products?|brands?|cultivation|dispensar(?:y|ies)|retail(?:er|ers|ing)?)";
+const VETO_TEXT: [RegExp, string][] = [
+  [new RegExp(`\\b${CANNA}\\b[^.]*\\b${CANNA_BIZ}\\b|\\b${CANNA_BIZ}\\b[^.]*\\b${CANNA}\\b`, "i"), "cannabis"],
+  [/\b(casinos?|sportsbooks?|sports betting|online gambling|igaming|lotter(?:y|ies))\b/i, "gambling"],
+  [/\b(bank holding company|savings bank|insurance company|reinsurance|payday loans?|pawn ?shops?)\b/i, "conventional finance"],
+  [/\badult entertainment\b/i, "adult entertainment"],
+];
+export function halalVeto(p: { description?: string | null; sector?: string | null; industry?: string | null } | null): string | null {
+  if (!p) return null;
+  const ind = VETO_INDUSTRY[String(p.industry || "").trim()];
+  if (ind) return ind;
+  const d = String(p.description || "");
+  for (const [re, why] of VETO_TEXT) if (re.test(d)) return why;
+  return null;
+}
+export function halalRule(t: string): string | null { return ETFS[t] || LEVERAGED.has(t) ? "leveraged/inverse ETF (swaps and interest-bearing collateral)" : null; }
+
+// Cached verdicts: his overrides never expire; API verdicts 30 days (doubtful 7, unknown 3); a failed check (source none) 10 minutes.
+const HALAL_TTL_H: Record<string, number> = { halal: 720, not_halal: 720, doubtful: 168, unknown: 72 };
+export function halalFresh(r: HalalRow, now: number): boolean {
+  if (r.override) return true;
+  const age = (now - new Date(r.checked_at as string).getTime()) / 3600000;
+  if (!Number.isFinite(age)) return false;
+  return age < (r.source === "none" ? 1 / 6 : HALAL_TTL_H[r.status] ?? 0);
+}
+export function halalFromRow(r: HalalRow): HalalVerdict {
+  const at = r.checked_at instanceof Date ? r.checked_at.toISOString() : r.checked_at ? String(r.checked_at) : null;
+  return { t: r.t, status: r.status, source: r.source, reason: r.reason || "", ok: r.status === "halal", checkedAt: at };
+}
+export function halalBadge(v: HalalVerdict): string {
+  if (!v.ok || v.source === "gate_off") return "";
+  if (v.source === "aabid_musaffa") return "✅ Halal: Musaffa (your check)";
+  if (v.source === "halal_terminal") return `✅ Halal: AAOIFI screen${v.reason ? ` (${v.reason})` : ""}`;
+  return "✅ Halal";
+}
+// API checks per day and per month (the free tier is 500 tokens = 100 screens a month); a quota or key error stops calls for the day.
+export function halalBudget(u: HalalUsage | null, today: string, maxDay: number, maxMonth: number): { ok: boolean; why: string | null; u: HalalUsage } {
+  const month = today.slice(0, 7);
+  let x: HalalUsage = u && typeof u === "object" ? { ...u } : { month, n: 0, day: today, dayN: 0, stop: null };
+  if (x.month !== month) x = { ...x, month, n: 0 };
+  if (x.day !== today) x = { ...x, day: today, dayN: 0, stop: null };
+  const why = x.stop ? String(x.stop) : x.dayN >= maxDay ? "daily cap" : x.n >= maxMonth ? "monthly cap" : null;
+  return { ok: !why, why, u: x };
+}
