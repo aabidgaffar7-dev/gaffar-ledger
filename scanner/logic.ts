@@ -375,7 +375,7 @@ export function holdSignals(p: Pos, x: Row | undefined, prevLow: number | null, 
 export type RunnerExit = { be: number; part: number; keep: number; trailFrom: number; trailAtr: number };
 export const RUNNER_EXIT: RunnerExit = { be: 1, part: 2, keep: 0.5, trailFrom: 1.5, trailAtr: 2.5 };
 const fmtR = (n: number) => String(Math.round(n * 10) / 10);
-export type Trade = { t: string; avg: number; stop: number; target: number; r1: number; be: boolean; tgtHit: boolean; done: boolean; closeWarned: boolean; src: "setup" | "auto"; mode?: Mode; hi?: number; trail?: number; atr?: number; lastTrail?: number; ex?: RunnerExit; re?: boolean; xh?: "pre" | "post"; stopTold?: boolean; postWarned?: boolean; burst?: boolean };
+export type Trade = { t: string; avg: number; stop: number; target: number; r1: number; be: boolean; tgtHit: boolean; done: boolean; closeWarned: boolean; src: "setup" | "auto"; mode?: Mode; hi?: number; trail?: number; atr?: number; lastTrail?: number; ex?: RunnerExit; re?: boolean; xh?: "pre" | "post"; stopTold?: boolean; postWarned?: boolean; burst?: boolean; exitP?: number; nag?: number };
 // opts (Lab v13): a re-entry gets fresh levels from today's volatility but keeps its setup's mode (and a runner's exits).
 export function newTrade(p: Pos, x: Row | undefined, plan: { stop: number; target: number; mode?: Mode } | null, ex?: RunnerExit, opts: { mode?: Mode; re?: boolean } = {}): Trade | null {
   if (!p.avg) return null;
@@ -428,6 +428,11 @@ export function trailLevel(tr: Trade): number {
 }
 // v14 o.phase: "pre"/"post" sell pings carry a limit price (market and stop orders don't run then); o.postEnd is when after-hours ends.
 export type XhOpts = { phase?: "pre" | "open" | "post"; postEnd?: number };
+// v16.3 (Lab Dec 3): still holding after the SELL ping. RETO on Dec 3: bought at $67.82, the 11:09 AM stop ping at $53.54 went
+// unanswered and the next ping was the 2:45 PM closeout at $13.53 (-80%). Once a stop or trailing-stop ping has gone out and he
+// still holds, each further 1R drop below that ping's price sends one more SELL ping (at most STILL_IN_MAX). Trade management only:
+// never halal-gated, never counted as a new loss.
+export const STILL_IN_MAX = 3;
 export function dayTradeSignals(tr: Trade, x: Row | undefined, mins: number, closeMins: number, o: XhOpts = {}): Ping[] {
   if (!x || !x.p) return [];
   const p = x.p, out: Ping[] = [];
@@ -440,11 +445,11 @@ export function dayTradeSignals(tr: Trade, x: Row | undefined, mins: number, clo
   const move = (q: number) => `${q >= tr.avg ? "up" : "down"} ${money(Math.abs(q - tr.avg))} a share (${q >= tr.avg ? "+" : ""}${((q / tr.avg - 1) * 100).toFixed(1)}%)`;
   if (!tr.done) {
     if (trail > tr.stop + 1e-9 && p <= trail) {
-      tr.done = true;
+      tr.done = true; tr.exitP = p; tr.nag = 0;
       if (p <= tr.avg) out.push({ ...base, kind: "be_exit", priority: 5, tags: ["warning"], title: `Exit ${tr.t}: back to your entry`, body: `${tr.t} ${money(p)} came back to your ${money(tr.avg)} entry after running to ${money(tr.hi)}. Sell now so a winner doesn't turn into a loss.` });
       else out.push({ ...base, kind: "be_exit", priority: 5, tags: ["moneybag"], title: `SELL ${tr.t}: trailing stop hit`, body: `${tr.t} ${money(p)} dropped to its ${money(trail)} trailing stop after topping at ${money(tr.hi)}. You're ${move(p)} from your ${money(tr.avg)} entry. Take the profit now.` });
     } else if (p <= tr.stop) {
-      tr.done = true;
+      tr.done = true; tr.exitP = p; tr.nag = 0;
       out.push({ ...base, kind: "stop", priority: 5, tags: ["rotating_light"], title: `SELL ${tr.t}: stop hit`, body: `${tr.t} ${money(p)} hit your ${money(tr.stop)} stop (you bought at ${money(tr.avg)}). Get out now: a small loss was the plan, a big one isn't.` });
     } else if (runner && !tr.tgtHit && p >= tr.avg + ex.part * r) {
       // Low-float runners spike and fade fast (NRSN gave back 60% from its high on Nov 25): bank half at +2R.
@@ -462,10 +467,15 @@ export function dayTradeSignals(tr: Trade, x: Row | undefined, mins: number, clo
       tr.lastTrail = trail;
       out.push({ ...base, kind: "breakeven", priority: 3, tags: ["arrow_up"], title: `Raise your ${tr.t} stop to ${money(trail)}`, body: `${tr.t} ${money(p)}, high ${money(tr.hi)}. A stop at ${money(trail)} locks in ${money(trail - tr.avg)} a share. I'll ping you to sell if it drops there.` });
     }
+  } else if (tr.exitP && (tr.nag ?? 0) < STILL_IN_MAX && p <= tr.exitP - ((tr.nag ?? 0) + 1) * r) {
+    tr.nag = Math.min(STILL_IN_MAX, Math.floor((tr.exitP - p) / r + 1e-9));
+    const lossR = (tr.avg - p) / r;
+    out.push({ ...base, stop: tr.exitP, kind: "still_in", priority: 5, tags: ["rotating_light"], title: `SELL ${tr.t}: still falling after my SELL ping`,
+      body: `${tr.t} ${money(p)} is ${money(tr.exitP - p)} a share below my ${money(tr.exitP)} SELL ping, and you still hold it. You're ${move(p)} from your ${money(tr.avg)} entry${lossR > 0 ? `: a ${fmtR(lossR)}R loss on a trade planned to risk 1R` : ""}. Sell now; the stop is how a small loss stays small.` });
   }
   const ph = o.phase || "open", postEnd = o.postEnd ?? closeMins + 240, lim = sellLimit(x.bid, p);
   if (ph !== "open") for (const w of out) {
-    if (w.kind === "stop" || w.kind === "be_exit") { w.title = `SELL ${tr.t} now: limit at ${px(lim)}`; w.body += ` Extended hours: market and stop orders don't run now, so sell with a limit at ${px(lim)}${x.bid ? `, just under the ${px(x.bid)} bid` : ""}.`; }
+    if (w.kind === "stop" || w.kind === "be_exit" || w.kind === "still_in") { w.title = `SELL ${tr.t} now: limit at ${px(lim)}`; w.body += ` Extended hours: market and stop orders don't run now, so sell with a limit at ${px(lim)}${x.bid ? `, just under the ${px(x.bid)} bid` : ""}.`; }
     else if (w.kind === "target") w.body += ` Extended hours: sell with a limit at ${px(lim)}, not a market order.`;
     else if (w.kind === "breakeven") w.body += " Stop orders don't run in extended hours: my SELL ping is your stop.";
   }
@@ -476,12 +486,12 @@ export function dayTradeSignals(tr: Trade, x: Row | undefined, mins: number, clo
   if (ph === "open" && !tr.closeWarned && mins >= closeMins - 15) {
     tr.closeWarned = true;
     out.push({ ...base, kind: "closeout", priority: 4, tags: ["alarm_clock"], title: `${tr.t}: regular hours end in 15 minutes`,
-      body: `Regular hours end in 15 minutes. Sell ${tr.t} before ${clock(closeMins)}, or if you hold into after-hours, your stop order stops working at ${clock(closeMins).replace(/ [AP]M$/, "")} and my SELL ping is your stop until ${clock(postEnd)}. ${tr.t} is ${money(p)}, ${move(p)} from your ${money(tr.avg)} entry.` });
+      body: `Sell ${tr.t} before ${clock(closeMins)}, or if you hold into after-hours, your stop order stops working at ${clock(closeMins).replace(/ [AP]M$/, "")} and my SELL ping is your stop until ${clock(postEnd)}. ${tr.t} is ${money(p)}, ${move(p)} from your ${money(tr.avg)} entry.` });
   }
   if (ph === "post" && !tr.postWarned && mins >= postEnd - 15) {
     tr.postWarned = true;
     out.push({ ...base, kind: "closeout", priority: 5, tags: ["alarm_clock"], title: `Sell ${tr.t}: after-hours ends in 15 minutes`,
-      body: `After-hours ends in 15 minutes: sell ${tr.t} now with a limit at ${px(lim)}. Day trades shouldn't ride overnight. ${tr.t} is ${money(p)}, ${move(p)} from your ${money(tr.avg)} entry.` });
+      body: `Sell ${tr.t} now with a limit at ${px(lim)}. Day trades shouldn't ride overnight. ${tr.t} is ${money(p)}, ${move(p)} from your ${money(tr.avg)} entry.` });
   }
   return out;
 }

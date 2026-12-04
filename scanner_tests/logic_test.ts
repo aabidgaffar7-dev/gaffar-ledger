@@ -65,7 +65,9 @@ Deno.test("day trades: breakeven, target, give-back exit, close-out", () => {
   const trailExit = dayTradeSignals(tr, row({ p: 10.3 }), 604, 900);
   assertEquals(trailExit.map((w) => w.kind), ["be_exit"], "trailing stop hit locks in the profit");
   assert(trailExit[0].title === "SELL XYZ: trailing stop hit" && trailExit[0].body.includes("up $0.30 a share"), trailExit[0].body);
-  assertEquals(dayTradeSignals(tr, row({ p: 9.5 }), 605, 900), [], "no repeats after the exit ping");
+  // v16.3: the exit ping never repeats; still holding 1R+ below it gets the still-in SELL ping instead (then nothing more here).
+  assertEquals(dayTradeSignals(tr, row({ p: 9.5 }), 605, 900).map((w) => w.kind), ["still_in"], "no repeat of the exit ping");
+  assertEquals(dayTradeSignals(tr, row({ p: 9.5 }), 606, 900), [], "no repeats after the exit ping");
   assertEquals(dayTradeSignals(tr, row({ p: 9.9 }), 885, 900).map((w) => w.kind), ["closeout"]);
   const loser = newTrade(pos, row({ atr: 0.05 }), null)!;
   assertEquals([loser.stop, loser.target, loser.src], [9.9, 10.2, "auto"]);
@@ -778,14 +780,14 @@ Deno.test("closeout wording v14: the regular close with the after-hours option, 
   const tr = newTrade(p, row({ atr: 0.05 }), { stop: 9.8, target: 10.4 })!;
   const reg = dayTradeSignals(tr, row({ p: 10.1 }), 885, 900, { phase: "open", postEnd: 1140 });
   assertEquals(reg.map((w) => w.kind), ["closeout"]);
-  assert(reg[0].body.startsWith("Regular hours end in 15 minutes. Sell XYZ before 3:00 PM, or if you hold into after-hours, your stop order stops working at 3:00 and my SELL ping is your stop until 7:00 PM."), reg[0].body);
+  assert(reg[0].body.startsWith("Sell XYZ before 3:00 PM, or if you hold into after-hours, your stop order stops working at 3:00 and my SELL ping is your stop until 7:00 PM."), reg[0].body);
   const half = newTrade(p, row({ atr: 0.05 }), { stop: 9.8, target: 10.4 })!;
   const e = dayTradeSignals(half, row({ p: 10.1 }), 705, 720, { phase: "open", postEnd: 960 });
-  assert(e[0].body.startsWith("Regular hours end in 15 minutes. Sell XYZ before 12:00 PM, or if you hold into after-hours, your stop order stops working at 12:00 and my SELL ping is your stop until 4:00 PM."), e[0].body);
+  assert(e[0].body.startsWith("Sell XYZ before 12:00 PM, or if you hold into after-hours, your stop order stops working at 12:00 and my SELL ping is your stop until 4:00 PM."), e[0].body);
   assertEquals(dayTradeSignals(tr, row({ p: 10.1, bid: 10.08 }), 1000, 900, { phase: "post", postEnd: 1140 }), []);
   const post = dayTradeSignals(tr, row({ p: 10.1, bid: 10.08 }), 1125, 900, { phase: "post", postEnd: 1140 });
   assertEquals(post.map((w) => w.kind), ["closeout"]);
-  assert(post[0].body.startsWith("After-hours ends in 15 minutes: sell XYZ now with a limit at $10.05. Day trades shouldn't ride overnight."), post[0].body);
+  assert(post[0].body.startsWith("Sell XYZ now with a limit at $10.05. Day trades shouldn't ride overnight."), post[0].body);
   assertEquals(dayTradeSignals(tr, row({ p: 10.1, bid: 10.08 }), 1126, 900, { phase: "post", postEnd: 1140 }), [], "once");
   const late = newTrade(p, row({ atr: 0.05 }), { stop: 9.8, target: 10.4 })!;
   assertEquals(dayTradeSignals(late, row({ p: 10.1, bid: 10.08 }), 1000, 900, { phase: "post", postEnd: 1140 }), [], "bought after the close: no regular closeout");
@@ -1345,4 +1347,47 @@ Deno.test("halal: a missing key or an empty budget is rechecked hourly; a failed
   assert(!halalFresh(r({ reason: "no screening key yet", checked_at: ago(1.2) }), now));
   assert(halalFresh(r({ reason: "out of checks (daily cap)" }), now));
   assert(!halalFresh(r({ reason: "screen failed: error 500", checked_at: ago(0.25) }), now));
+});
+
+import { STILL_IN_MAX } from "../scanner/logic.ts";
+Deno.test("v16.3 still in after the SELL ping: one more SELL ping per further 1R drop, at most STILL_IN_MAX, never a new loss or a buy", () => {
+  const p: Pos = { t: "XYZ", qty: 10, today: 10, avg: 10 };
+  const tr = newTrade(p, row({ atr: 0.05 }), { stop: 9, target: 12 })!;
+  const stop = dayTradeSignals(tr, row({ p: 8.9 }), 600, 900);
+  assertEquals(stop.map((w) => w.kind), ["stop"]);
+  assertEquals(dayTradeSignals(tr, row({ p: 8.5 }), 601, 900), [], "less than 1R below the SELL ping: quiet");
+  const n1 = dayTradeSignals(tr, row({ p: 7.8 }), 602, 900);
+  assertEquals(n1.map((w) => w.kind), ["still_in"]);
+  assert(n1[0].title === "SELL XYZ: still falling after my SELL ping", n1[0].title);
+  assert(n1[0].body.includes("$1.10 a share below my $8.90 SELL ping") && n1[0].body.includes("2.2R loss on a trade planned to risk 1R"), n1[0].body);
+  assertEquals(n1[0].priority, 5);
+  assertEquals(dayTradeSignals(tr, row({ p: 7.7 }), 603, 900), [], "same 1R band: no repeat");
+  assertEquals(dayTradeSignals(tr, row({ p: 6.0 }), 604, 900).map((w) => w.kind), ["still_in"], "2R below");
+  assertEquals(dayTradeSignals(tr, row({ p: 4.9 }), 605, 900).map((w) => w.kind), ["still_in"], "4R below: one ping, capped");
+  assertEquals(tr.nag, STILL_IN_MAX);
+  assertEquals(dayTradeSignals(tr, row({ p: 1 }), 606, 900), [], "at most STILL_IN_MAX");
+  assert(!HALAL_KINDS.has("still_in"), "trade management is never halal-gated");
+  // a winner that hit its trailing stop and then fell 1R below that ping
+  const w = newTrade(p, row({ atr: 0.05 }), { stop: 9.8, target: 10.4 })!;
+  dayTradeSignals(w, row({ p: 10.45 }), 600, 900);
+  assertEquals(dayTradeSignals(w, row({ p: 10.3 }), 601, 900).map((z) => z.kind), ["be_exit"]);
+  assertEquals(dayTradeSignals(w, row({ p: 10.15 }), 602, 900), []);
+  assertEquals(dayTradeSignals(w, row({ p: 10.1 }), 603, 900).map((z) => z.kind), ["still_in"]);
+  // extended hours: the still-in ping carries a limit price like the stop ping
+  const x = newTrade(p, row({ atr: 0.05 }), { stop: 9, target: 12 })!;
+  dayTradeSignals(x, row({ p: 8.9, bid: 8.88 }), 1000, 900, { phase: "post", postEnd: 1140 });
+  const xs = dayTradeSignals(x, row({ p: 7.8, bid: 7.78 }), 1001, 900, { phase: "post", postEnd: 1140 });
+  assertEquals(xs.map((z) => z.kind), ["still_in"]);
+  assert(xs[0].title.startsWith("SELL XYZ now: limit at $") && xs[0].body.includes("Extended hours"), xs[0].title + " | " + xs[0].body);
+  // a trade with no exit ping yet never gets one
+  const fresh = newTrade(p, row({ atr: 0.05 }), { stop: 9, target: 12 })!;
+  assertEquals(dayTradeSignals(fresh, row({ p: 9.5 }), 600, 900), []);
+});
+Deno.test("v16.3 closeout pings don't repeat their title in the body", () => {
+  const p: Pos = { t: "XYZ", qty: 100, today: 100, avg: 10 };
+  const tr = newTrade(p, row({ atr: 0.05 }), { stop: 9.8, target: 10.4 })!;
+  const reg = dayTradeSignals(tr, row({ p: 10.1 }), 885, 900, { phase: "open", postEnd: 1140 })[0];
+  assert(reg.title === "XYZ: regular hours end in 15 minutes" && !reg.body.toLowerCase().includes("hours end in 15 minutes"), reg.body);
+  const post = dayTradeSignals(tr, row({ p: 10.1, bid: 10.08 }), 1125, 900, { phase: "post", postEnd: 1140 })[0];
+  assert(post.title === "Sell XYZ: after-hours ends in 15 minutes" && !post.body.toLowerCase().includes("ends in 15 minutes"), post.body);
 });
