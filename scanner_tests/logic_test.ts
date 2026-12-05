@@ -395,6 +395,25 @@ Deno.test("replay: a runner that breaks out and trails is a winner; one that fad
   assertEquals([none.filled, none.reason], [false, "never qualified"], "no volume, no trade");
 });
 
+Deno.test("v16.4: no TRIGGERED buy ping once the price ran past the target or over 1R above the trigger (DOCU Dec 4)", () => {
+  const t0 = Date.now();
+  const docu: Armed = { t: "DOCU", kind: "breakout", entry: 83.6, stop: 82.2, target: 86.4, at: t0, state: "armed", paper: false, mode: "std", risk: 1.19, dollars: 70.87, shares: 0.85 };
+  const w = armedSignals(docu, row({ p: 90.73 }), t0 + 60000, 4);
+  assertEquals([w.length, w[0].kind, docu.state], [1, "ran_past", "dead"]);
+  assertEquals([w[0].entry, w[0].stop, w[0].target], [undefined, undefined, undefined]);
+  assert(w[0].title.startsWith("SKIP: DOCU"), w[0].title);
+  assert(w[0].body.includes("past the $86.40 target"), w[0].body);
+  assertEquals(armedSignals(docu, row({ p: 84 }), t0 + 120000, 4), []); // dead: no buy ping when it comes back
+  const a: Armed = { t: "XYZ", kind: "breakout", entry: 11.02, stop: 10.4, target: 13.5, at: t0, state: "armed", paper: false };
+  const over = armedSignals(a, row({ p: 11.7 }), t0 + 60000, 4); // 1.10R over the trigger, under the target
+  assertEquals([over[0].kind, a.state], ["ran_past", "dead"]);
+  assert(over[0].body.includes("1.1R over the trigger"), over[0].body);
+  const ok: Armed = { ...a, state: "armed" };
+  const hit = armedSignals(ok, row({ p: 11.6 }), t0 + 60000, 4); // 0.94R over: still a normal trigger
+  assertEquals([hit[0].kind, hit[0].entry, ok.state], ["triggered", 11.02, "triggered"]);
+  const runner: Armed = { ...a, state: "armed", mode: "runner", target: 0 };
+  assertEquals(armedSignals(runner, row({ p: 12 }), t0 + 60000, 4)[0].kind, "ran_past"); // no target: the 1R test alone
+});
 // ---------- Lab v11 (Nov 25 2026): tunable runner stops and exits, multi-variant replays ----------
 Deno.test("triggered pings show cents when the stop costs under $10 (CTRI said 'about $0' on Nov 25)", () => {
   const t0 = Date.now();

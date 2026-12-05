@@ -307,6 +307,17 @@ export function armedSignals(a: Armed, x: Row | undefined, now: number, risk: nu
   const p = x.p;
   if (p <= a.stop || now - a.at > 90 * 60000) { a.state = "dead"; return []; }
   if (p < a.entry) return [];
+  // v16.4 (Weekend Lab, Dec 5): no buy ping once the price has run past the plan. DOCU Dec 4: TRIGGERED at $90.73 on an $83.60
+  // trigger with an $86.40 target and an $82.20 stop, sized off $83.60 (real risk ~7x the ping's). Past the target, or more than 1R
+  // over the trigger, the setup dies and he gets a skip notice instead (no entry, stop or target: nothing to grade or buy).
+  const R = a.entry - a.stop, pastTarget = a.target > a.entry && p >= a.target, overR = R > 0 ? (p - a.entry) / R : 0;
+  if (pastTarget || overR > 1) {
+    a.state = "dead";
+    const why = pastTarget ? `already past the ${money(a.target)} target` : `${overR.toFixed(1)}R over the trigger`;
+    const mult = R > 0 ? (p - a.stop) / R : 0;
+    return [{ t: a.t, kind: "ran_past", priority: 3, quiet: a.paper, tags: ["no_entry_sign"], price: p,
+      title: `SKIP: ${a.t} ran past the plan`, body: `Now ${money(p)}, ${why} (trigger ${money(a.entry)}, stop ${money(a.stop)}). Buying here would risk about ${mult.toFixed(1)}x the planned amount to that stop. No trade; I'll ping a fresh setup if it sets one up.` }];
+  }
   a.state = "triggered";
   const size = a.dollars && a.shares ? `Buy about ${shares(a.shares)} shares (${money(a.dollars, 0)}); the stop costs about ${money(a.risk ?? risk, (a.risk ?? risk) < 10 ? 2 : 0)}.` : `Size it so the stop costs about ${money(a.risk ?? risk)}.`;
   const exit = a.mode === "runner" ? "No fixed target: I'll trail it and tell you when to sell." : `Target ${money(a.target)}. Once you buy, I'll track it and tell you when to sell.`;
