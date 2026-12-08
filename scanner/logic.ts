@@ -105,7 +105,7 @@ export function watchScan(symbols: string[]) {
   };
 }
 
-export type Row = { t: string; name: string; p: number | null; chg: number | null; rv: number | null; vwap: number | null; hi: number | null; lo: number | null; spr: number | null; atr: number | null; pl: number | null; float?: number | null; status?: string | null; haltEnd?: number | null; vol?: number | null; pmHi?: number | null; pmVol?: number | null; avgVol?: number | null; vol15?: number | null; low15?: number | null; bid?: number | null; ahChg?: number | null; ahVol?: number | null; high15?: number | null };
+export type Row = { t: string; name: string; p: number | null; chg: number | null; rv: number | null; vwap: number | null; hi: number | null; lo: number | null; spr: number | null; atr: number | null; pl: number | null; float?: number | null; status?: string | null; haltEnd?: number | null; vol?: number | null; pmHi?: number | null; pmVol?: number | null; avgVol?: number | null; vol15?: number | null; low15?: number | null; bid?: number | null; ahChg?: number | null; ahVol?: number | null; high15?: number | null; rc?: number | null; ask?: number | null; lastAt?: number | null };
 export function num(v: unknown): number | null { if (v === null || v === undefined || v === "") return null; const n = parseFloat(String(v)); return isFinite(n) ? n : null; }
 export function toRow(r: any): Row {
   const c = (r && r.columns) || {};
@@ -337,7 +337,7 @@ export type Pos = { t: string; qty: number; today: number; avg: number | null };
 export function isSwing(p: Pos) { return p.qty - p.today > 1e-6; }
 // v14.1: pre-market and after-hours check holdings every minute only for day trades (bought today, or a trade opened in extended hours);
 // swing positions like NVDA are checked every 5 minutes, so holding one doesn't spend ~5 Robinhood calls a minute for hours.
-export function dayTradeHeld(list: Pos[], trades: Record<string, { xh?: "pre" | "post" }> = {}): boolean {
+export function dayTradeHeld(list: Pos[], trades: Record<string, { xh?: "pre" | "post" | "night" }> = {}): boolean {
   return list.some((p) => p.qty > 0 && !NO_CALLS.has(p.t) && (!isSwing(p) || !!trades[p.t]?.xh));
 }
 
@@ -386,7 +386,7 @@ export function holdSignals(p: Pos, x: Row | undefined, prevLow: number | null, 
 export type RunnerExit = { be: number; part: number; keep: number; trailFrom: number; trailAtr: number };
 export const RUNNER_EXIT: RunnerExit = { be: 1, part: 2, keep: 0.5, trailFrom: 1.5, trailAtr: 2.5 };
 const fmtR = (n: number) => String(Math.round(n * 10) / 10);
-export type Trade = { t: string; avg: number; stop: number; target: number; r1: number; be: boolean; tgtHit: boolean; done: boolean; closeWarned: boolean; src: "setup" | "auto"; mode?: Mode; hi?: number; trail?: number; atr?: number; lastTrail?: number; ex?: RunnerExit; re?: boolean; xh?: "pre" | "post"; stopTold?: boolean; postWarned?: boolean; burst?: boolean; exitP?: number; nag?: number };
+export type Trade = { t: string; avg: number; stop: number; target: number; r1: number; be: boolean; tgtHit: boolean; done: boolean; closeWarned: boolean; src: "setup" | "auto"; mode?: Mode; hi?: number; trail?: number; atr?: number; lastTrail?: number; ex?: RunnerExit; re?: boolean; xh?: "pre" | "post" | "night"; stopTold?: boolean; postWarned?: boolean; burst?: boolean; exitP?: number; nag?: number };
 // opts (Lab v13): a re-entry gets fresh levels from today's volatility but keeps its setup's mode (and a runner's exits).
 export function newTrade(p: Pos, x: Row | undefined, plan: { stop: number; target: number; mode?: Mode } | null, ex?: RunnerExit, opts: { mode?: Mode; re?: boolean } = {}): Trade | null {
   if (!p.avg) return null;
@@ -438,7 +438,8 @@ export function trailLevel(tr: Trade): number {
   return trail;
 }
 // v14 o.phase: "pre"/"post" sell pings carry a limit price (market and stop orders don't run then); o.postEnd is when after-hours ends.
-export type XhOpts = { phase?: "pre" | "open" | "post"; postEnd?: number };
+// v17 "night": the 24 Hour Market overnight session and its 3:00-6:00 AM pre-market (limit orders for whole shares only, no closeouts).
+export type XhOpts = { phase?: "pre" | "open" | "post" | "night"; postEnd?: number };
 // v16.3 (Lab Dec 3): still holding after the SELL ping. RETO on Dec 3: bought at $67.82, the 11:09 AM stop ping at $53.54 went
 // unanswered and the next ping was the 2:45 PM closeout at $13.53 (-80%). Once a stop or trailing-stop ping has gone out and he
 // still holds, each further 1R drop below that ping's price sends one more SELL ping (at most STILL_IN_MAX). Trade management only:
@@ -485,12 +486,18 @@ export function dayTradeSignals(tr: Trade, x: Row | undefined, mins: number, clo
       body: `${tr.t} ${money(p)} is ${money(tr.exitP - p)} a share below my ${money(tr.exitP)} SELL ping, and you still hold it. You're ${move(p)} from your ${money(tr.avg)} entry${lossR > 0 ? `: a ${fmtR(lossR)}R loss on a trade planned to risk 1R` : ""}. Sell now; the stop is how a small loss stays small.` });
   }
   const ph = o.phase || "open", postEnd = o.postEnd ?? closeMins + 240, lim = sellLimit(x.bid, p);
-  if (ph !== "open") for (const w of out) {
+  if (ph === "pre" || ph === "post") for (const w of out) {
     if (w.kind === "stop" || w.kind === "be_exit" || w.kind === "still_in") { w.title = `SELL ${tr.t} now: limit at ${px(lim)}`; w.body += ` Extended hours: market and stop orders don't run now, so sell with a limit at ${px(lim)}${x.bid ? `, just under the ${px(x.bid)} bid` : ""}.`; }
     else if (w.kind === "target") w.body += ` Extended hours: sell with a limit at ${px(lim)}, not a market order.`;
     else if (w.kind === "breakeven") w.body += " Stop orders don't run in extended hours: my SELL ping is your stop.";
   }
-  if (ph === "open" && tr.xh === "pre" && !tr.stopTold && !tr.done) {
+  if (ph === "night") for (const w of out) {
+    if (w.kind === "stop" || w.kind === "be_exit" || w.kind === "still_in") { w.title = `SELL ${tr.t} now: limit at ${px(lim)}`; w.body += ` Overnight (24 Hour Market): only limit orders for whole shares run now, so sell with a limit at ${px(lim)}${x.bid ? `, just under the ${px(x.bid)} bid` : ""}.`; }
+    else if (w.kind === "target") w.body += ` Overnight: sell with a limit at ${px(lim)} (whole shares), not a market order.`;
+    else if (w.kind === "breakeven") w.body += " Stop orders don't run overnight: my SELL ping is your stop.";
+  }
+  // v17: a trade carried from the overnight session gets the same 8:30 "place your stop order now" ping as a pre-market trade
+  if (ph === "open" && (tr.xh === "pre" || tr.xh === "night") && !tr.stopTold && !tr.done) {
     tr.stopTold = true;
     out.push({ ...base, kind: "real_stop", priority: 4, tags: ["shield"], title: `${tr.t}: place your stop order now`, body: `Regular hours started: you can now place a real stop order at ${px(trail)}.` });
   }
@@ -527,7 +534,9 @@ export function quoteRows(res: any, atr: Record<string, number> = {}): Row[] {
     const tr = Date.parse(q.venue_last_trade_time || "") || 0, te = Date.parse(q.venue_last_non_reg_trade_time || "") || 0;
     const p = ext !== null && te > tr ? ext : reg;
     const prev = num(q.adjusted_previous_close);
-    out.push({ t, name: "", p, chg: p && prev ? p / prev - 1 : null, rv: null, vwap: null, hi: null, lo: null, spr: null, atr: atr[t] ?? null, pl: null, status: q.state && q.state !== "active" ? String(q.state) : null, bid: num(q.bid_price) || null });
+    // v17: rc = the regular session's last trade (the regular close in extended hours and overnight), ask and the time of p
+    out.push({ t, name: "", p, chg: p && prev ? p / prev - 1 : null, rv: null, vwap: null, hi: null, lo: null, spr: null, atr: atr[t] ?? null, pl: null, status: q.state && q.state !== "active" ? String(q.state) : null, bid: num(q.bid_price) || null,
+      rc: reg, ask: num(q.ask_price) || null, lastAt: (ext !== null && te > tr ? te : tr) || null });
   }
   return out;
 }
@@ -767,14 +776,32 @@ export function ctNow(d = new Date()) {
   const h = parseInt(o.hour, 10) % 24, m = parseInt(o.minute, 10);
   return { date: `${o.year}-${o.month}-${o.day}`, wd: o.weekday, mins: h * 60 + m, hm: `${h % 12 || 12}:${String(m).padStart(2, "0")} ${h < 12 ? "AM" : "PM"}` };
 }
+// v17 (Dec 8 2026, 24/5): Robinhood's 24 Hour Market runs an overnight session 7:00 PM-3:00 AM CT, Sunday night through Thursday night,
+// for the stocks on its 24 Hour Market list only, and never into a market holiday; 3:00-6:00 AM is pre-market for those stocks only.
+// The scanner's night is both windows, and it belongs to the trading day that follows (Robinhood and the exchanges date overnight
+// trades that way), so the night's state, signals, candidates and bursts carry that trading date.
+export function addDays(date: string, n: number): string { return new Date(Date.parse(date + "T12:00:00Z") + n * 86400000).toISOString().slice(0, 10); }
+export function weekdayOf(date: string): number { return new Date(Date.parse(date + "T12:00:00Z")).getUTCDay(); }
+export function isTradingDay(date: string): boolean { const w = weekdayOf(date); return w >= 1 && w <= 5 && !HOLIDAYS.includes(date); }
+export const NIGHT_START = 1140, NIGHT_END = 180; // 7:00 PM and 3:00 AM CT
+export type NightPhase = "overnight" | "early24";
+export function nightOf(c: { date: string; mins: number }): { date: string; phase: NightPhase } | null {
+  if (c.mins >= NIGHT_START) { const t = addDays(c.date, 1); return isTradingDay(t) ? { date: t, phase: "overnight" } : null; }
+  if (c.mins < NIGHT_END) return isTradingDay(c.date) ? { date: c.date, phase: "overnight" } : null;
+  if (c.mins < 360) return isTradingDay(c.date) ? { date: c.date, phase: "early24" } : null;
+  return null;
+}
 // Times in minutes after midnight Central (v14, every hour Robinhood trades): early watch 3:00-6:00 AM (silent), pre-market 6:00-8:30
 // (Robinhood's pre-market opens at 7:00 ET), regular session 8:30-3:00 (12:00 on early-close days), after-hours from the close
 // for 4 hours (to 7:00 PM CT, 8:00 PM ET; 4:00 PM on early-close days). Weekends and holidays are closed all day.
+// v17: overnight = the 24 Hour Market's overnight session (nightOf); night = the trading date a night run belongs to (also set 3:00-6:00 AM).
+// The day-session fields (open, pre, early, post, close, postEnd) are unchanged.
 export function session(d = new Date()) {
   const c = ctNow(d);
   const close = EARLY.includes(c.date) ? 720 : 900, postEnd = close + 240, m = c.mins;
-  if (c.wd === "Sat" || c.wd === "Sun" || HOLIDAYS.includes(c.date)) return { open: false, pre: false, early: false, post: false, close, postEnd, c };
-  return { open: m >= 510 && m < close, pre: m >= 360 && m < 510, early: m >= 180 && m < 360, post: m >= close && m < postEnd, close, postEnd, c };
+  const nt = nightOf(c), overnight = nt?.phase === "overnight", night = nt?.date ?? null;
+  if (c.wd === "Sat" || c.wd === "Sun" || HOLIDAYS.includes(c.date)) return { open: false, pre: false, early: false, post: false, overnight, night, close, postEnd, c };
+  return { open: m >= 510 && m < close, pre: m >= 360 && m < 510, early: m >= 180 && m < 360, post: m >= close && m < postEnd, overnight, night, close, postEnd, c };
 }
 
 // ---------- extended hours (v14, Nov 29 2026) ----------
@@ -842,8 +869,8 @@ export function sizeFor<T extends Setup>(s: T, a: Acct, tied: Tied | null, r: Ri
 // Buy limit at the price rounded up to the tick, "no higher". Stop at the 15-minute low, clamped to 5-15% under the entry.
 // Shares = floor(equity x runnerRiskPct x xhRiskMult / (entry - stop)), capped at runnerMaxPosPct of equity and by buying power;
 // when buying power can't cover it because the cash is in a position, the size stays and the ping says to sell that first.
-export type XhPlan = { t: string; phase: "pre" | "post"; entry: number; stop: number; target: number; shares: number; dollars: number; riskUsd: number; tied: Tied | null; paper: boolean; short: boolean };
-export function xhPlan(x: Row, phase: "pre" | "post", a: Acct, tied: Tied | null, r: Risk = DEFAULT_RISK, mult = 0.5): XhPlan | null {
+export type XhPlan = { t: string; phase: "pre" | "post" | "night"; entry: number; stop: number; target: number; shares: number; dollars: number; riskUsd: number; tied: Tied | null; paper: boolean; short: boolean };
+export function xhPlan(x: Row, phase: "pre" | "post" | "night", a: Acct, tied: Tied | null, r: Risk = DEFAULT_RISK, mult = 0.5): XhPlan | null {
   if (!x.p || !(x.p > 0)) return null;
   const paper = isPaper(a), equity = paper ? 100 : (a.value ?? a.bp ?? 0), bp = paper ? 100 : (a.bp ?? 0);
   const entry = tickUp(x.p);
@@ -861,13 +888,13 @@ export function xhPlan(x: Row, phase: "pre" | "post", a: Acct, tied: Tied | null
   return { t: x.t, phase, entry, stop, target: rnd(entry + 3 * rps), shares: sh, dollars: sh * entry, riskUsd: sh * rps, tied: tiedOut, paper, short };
 }
 export function xhPlanText(pl: XhPlan, close = 900, mult = 0.5) {
-  const when = pl.phase === "pre" ? "before 8:30 AM" : `after ${clock(close)}`;
+  const when = pl.phase === "pre" ? "before 8:30 AM" : pl.phase === "night" ? "overnight or before 8:30 AM" : `after ${clock(close)}`;
   const half = Math.abs(mult - 0.5) < 1e-9 ? "half your normal risk" : `${Math.round(mult * 100)}% of your normal risk`;
   const usd = (v: number) => money(v, Math.abs(v) < 10 ? 2 : 0);
   // v14.1: a 0-share plan says why: buying power, or half-risk sizing under one share (that case used to blame buying power too).
   const size = pl.shares >= 1 ? `${pl.shares} shares (${usd(pl.dollars)}) at ${half}${pl.short ? ", capped by your buying power" : ""}: you'd lose about ${usd(pl.riskUsd)} if the stop hits.`
     : pl.short ? "Your buying power can't cover a share right now." : `Sizing at ${half} allows less than one share here (the stop is ${px(pl.entry - pl.stop)} a share away), so there's no trade at your size.`;
-  return `Plan (limit orders only): buy with a limit at ${px(pl.entry)}, no higher. Stop ${px(pl.stop)}: Robinhood won't run a stop order ${when}, so my SELL ping is your stop. ${size}${pl.tied ? " " + cashLine(pl.tied) : ""}${pl.paper ? " Paper trade only: your account is under $10." : ""}`;
+  return `Plan (limit orders only${pl.phase === "night" ? ", whole shares" : ""}): buy with a limit at ${px(pl.entry)}, no higher. Stop ${px(pl.stop)}: Robinhood won't run a stop order ${when}, so my SELL ping is your stop. ${size}${pl.tied ? " " + cashLine(pl.tied) : ""}${pl.paper ? " Paper trade only: your account is under $10." : ""}`;
 }
 // Saved with the day's armed setups so a fill picks up the plan's levels through planFor() (and counts toward maxBuysPerDay as usual).
 export function xhArmed(pl: XhPlan, now: number): Armed {
@@ -940,7 +967,7 @@ export function ahAlertPing(x: Watch, close: number, plan: XhPlan | null, planTx
 // (bad prints: POM's 6:02 AM spike to 37.19 on Nov 27). Calibration (5 days x 217 small caps, Nov 20-27): 26 trades, 54% winners,
 // +11.7R, positive 4 of 5 days. The edge is speed: a limit anchored to the signal candle kept +11.7R where a market buy a minute late
 // kept +3.4R, so the ping leads with the limit (+1% regular hours, +2% pre-market and after-hours) and he must not chase.
-export type BurstSess = "pre" | "reg" | "post";
+export type BurstSess = "pre" | "reg" | "post" | "night"; // v17: "night" only for overnight burst plans (burstPlan, gradeBurst)
 export type BurstCfg = { burst: boolean; burstWindow: number; burstPct: number; burstVolX: number; burstBaseCandles: number; burstMinDollarVol: number; burstScanPct: number;
   burstScanDollarVol: number; burstMinPrice: number; burstMaxPrice: number; burstMaxFloat: number; burstNearHigh: number; burstMaxPct: number; burstLastTol: number;
   burstMaxSpread: number; burstMax: number; burstGapMin: number; burstRealertPct: number; burstNoEntryMins: number; burstPostNoEntryMins: number; burstPre: boolean;
@@ -1156,7 +1183,8 @@ export function burstExit(o: BurstCfg = BURST_DEFAULTS): RunnerExit { return { b
 // burstFillMins full minutes after the signal trades at or below the limit (at the limit, or the open if lower); the stop is checked on
 // the fill bar too and before targets in every bar; half at +burstPartR, the rest kept at +burstKeepR and trailed; out 15 minutes before
 // the regular close (pre-market and regular entries) or the after-hours end (after-hours entries).
-export function gradeBurst(bars: Bar[], g: { entry: number; stop: number; at: number; sess?: BurstSess | null }, closeMins = 900, o: BurstCfg = BURST_DEFAULTS): PingGrade {
+// v17 g.endAt: an explicit exit time (overnight plans, whose bars cross midnight) instead of the session's end on the CT clock.
+export function gradeBurst(bars: Bar[], g: { entry: number; stop: number; at: number; sess?: BurstSess | null; endAt?: number }, closeMins = 900, o: BurstCfg = BURST_DEFAULTS): PingGrade {
   if (!bars.length) return { outcome: "no_data", r: null, why: "no bars" };
   if (!(g.entry > g.stop)) return { outcome: "no_data", r: null, why: "bad levels" };
   const mm = dayClock(bars), ctHm = (at: number) => hmOf(mm(at)), pm = mm(g.at);
@@ -1188,7 +1216,7 @@ export function gradeBurst(bars: Bar[], g: { entry: number; stop: number; at: nu
     let t = tr.trail;
     if (tr.partial) t = Math.max(t, tr.entry + o.burstKeepR * tr.r, tr.hi - o.burstTrailAtr * atr);
     tr.trail = t;
-    if (m >= end) return done(b, b.c, "close");
+    if (g.endAt !== undefined ? b.at >= g.endAt : m >= end) return done(b, b.c, "close");
   }
   if (tr) return done(bars[bars.length - 1], bars[bars.length - 1].c, "end of data");
   return { outcome: "no_fill", r: null, why: "no bars after the signal" };
@@ -1289,3 +1317,287 @@ export function halalBudget(u: HalalUsage | null, today: string, maxDay: number,
   const why = x.stop ? String(x.stop) : x.dayN >= maxDay ? "daily cap" : x.n >= maxMonth ? "monthly cap" : null;
   return { ok: !why, why, u: x };
 }
+
+// ---------- v17 overnight: 24/5 coverage (Dec 8 2026) ----------
+// Aabid (chat, Dec 8): the scanner online whenever he can trade, every profit opportunity at any hour. Overnight (7:00 PM-3:00 AM CT,
+// Sunday-Thursday nights, never into a holiday) Robinhood trades only its 24 Hour Market list: whole-share limit orders inside ATS price bands
+// of about +/-20% of a reference price, no market or stop orders. 3:00-6:00 AM is pre-market for the same list. The night run (index.ts
+// runNight) covers both windows: it manages his 24 Hour Market holdings like after-hours (SELL pings carry a limit a few ticks under the bid;
+// the SELL ping is his only stop; holdings he can't trade overnight get nothing until they can trade) and pings overnight movers and bursts
+// on that list with a whole-share limit plan at half his normal risk (xhRiskMult), at most overnightMax a night, labelled Overnight and
+// "untested so far" until the Lab has graded overnightTestedN of them. Every candidate is logged: ledger.candidates under the night's trading
+// date with night_* reasons (never 'candidate' or 'pinged', so day-session first_ok_ts and pinged_ts stay clean) and ledger.bursts with
+// session 'overnight' or 'early24'.
+export type NightCfg = { overnight: boolean; overnightPing: boolean; overnightEarlyPing: boolean; overnightMax: number; overnightEvery: number; overnightMinChg: number;
+  overnightMinDollarVol: number; overnightMinPrice: number; overnightMaxPrice: number; overnightMaxSpread: number; overnightFreshMin: number; overnightGapMin: number;
+  overnightRealertPct: number; overnightBurstPct: number; overnightBurstVolX: number; overnightBurstDollarVol: number; overnightBurstScanPct: number;
+  overnightBurstScanDollarVol: number; overnightBurstNearHigh: number; overnightBurstPing: boolean; overnightBurstEarlyPing: boolean; overnightFillMins: number;
+  overnightTestedN: number; overnightTradTtlH: number; overnightCalls: number; overnightDropPct: number };
+// overnight: the master switch (off = the night is skipped and 3:00-6:00 AM is the v14 silent early watch again). overnightPing: opportunity
+// pings at all (off = log-only). overnightEarlyPing: mover pings 3:00-6:00 AM. overnightBurstPing / overnightBurstEarlyPing: burst pings in
+// the overnight session / 3:00-6:00 AM (pre-market bursts stay log-only, like the 6:00 AM pre-market rule). overnightEvery: minutes between
+// mover scans (the burst scan runs every minute). overnightCalls: Robinhood calls a night run may make (the scans are skipped past it).
+export const NIGHT_DEFAULTS: NightCfg = { overnight: true, overnightPing: true, overnightEarlyPing: true, overnightMax: 6, overnightEvery: 2, overnightMinChg: 0.10,
+  overnightMinDollarVol: 100_000, overnightMinPrice: 1, overnightMaxPrice: 500, overnightMaxSpread: 0.02, overnightFreshMin: 20, overnightGapMin: 60,
+  overnightRealertPct: 0.10, overnightBurstPct: 0.08, overnightBurstVolX: 5, overnightBurstDollarVol: 50_000, overnightBurstScanPct: 0.05,
+  overnightBurstScanDollarVol: 20_000, overnightBurstNearHigh: 0.7, overnightBurstPing: true, overnightBurstEarlyPing: false, overnightFillMins: 5,
+  overnightTestedN: 10, overnightTradTtlH: 20, overnightCalls: 8, overnightDropPct: 0.04 };
+const clampN = (v: number, lo: number, hi: number) => Math.min(Math.max(v, lo), hi);
+// The night keys of the merged config; a value of the wrong type keeps the default, and floors and ceilings keep a typo in ledger.kv
+// 'config' from flooding his phone at night or Robinhood's rate limit.
+export function nightCfgOf(cfg: Record<string, unknown> = {}): NightCfg {
+  const o: Record<string, unknown> = { ...NIGHT_DEFAULTS };
+  for (const k of Object.keys(NIGHT_DEFAULTS)) {
+    const v = cfg[k], d = (NIGHT_DEFAULTS as Record<string, unknown>)[k];
+    if (typeof d === "boolean") { if (typeof v === "boolean") o[k] = v; } else { const n = num(v); if (n !== null) o[k] = n; }
+  }
+  const c = o as NightCfg;
+  c.overnightMax = clampN(Math.round(c.overnightMax), 0, 12);
+  c.overnightEvery = clampN(Math.round(c.overnightEvery), 1, 10);
+  c.overnightCalls = clampN(Math.round(c.overnightCalls), 3, 12);
+  c.overnightMaxSpread = clampN(c.overnightMaxSpread, 0.002, 0.05);
+  c.overnightMinPrice = Math.max(c.overnightMinPrice, 0.5);
+  c.overnightMinChg = Math.max(c.overnightMinChg, 0.03);
+  c.overnightMinDollarVol = Math.max(c.overnightMinDollarVol, 25_000);
+  c.overnightBurstPct = Math.max(c.overnightBurstPct, 0.03);
+  c.overnightBurstDollarVol = Math.max(c.overnightBurstDollarVol, 20_000);
+  c.overnightFreshMin = clampN(c.overnightFreshMin, 1, 120);
+  c.overnightGapMin = Math.max(c.overnightGapMin, 5);
+  c.overnightFillMins = clampN(Math.round(c.overnightFillMins), 1, 30);
+  c.overnightTradTtlH = clampN(c.overnightTradTtlH, 1, 168);
+  c.overnightDropPct = clampN(c.overnightDropPct, 0.02, 0.5);
+  return c;
+}
+// Hourly candles since 7:00 PM CT, counting the hour in progress: 1 at 7:00-7:59 PM, 8 at 2:00-2:59 AM, 11 at 5:00-5:59 AM.
+export function nightHours(mins: number) { const since = mins >= NIGHT_START ? mins - NIGHT_START : mins + 1440 - NIGHT_START; return clampN(Math.floor(since / 60) + 1, 1, 12); }
+const ON_CHG = 'tradeAllDay.price / price(session="regular") - 1';
+// Overnight movers: one preview_scan for stocks up overnightMinChg from the regular close with overnightMinDollarVol traded since 7:00 PM CT.
+// The move is tradeAllDay.price against price(session="regular") (the after-hours scan's expression), the dollars the hourly turnover since
+// 7:00 PM. tradeAllDay.price can be days old on a quiet name (MODD Dec 8: a Dec 7 pre-market print showed +33%), so the time of that trade
+// comes back too (nightCheck: overnightFreshMin). The scanner's quote fields are stale outside regular hours (AVAV Dec 8 after-hours: scanner
+// bid $104.64, live bid $114.75), so spreads come from get_equity_quotes right before a ping (nightLive).
+export function nightScan(o: NightCfg = NIGHT_DEFAULTS, hours = 1) {
+  const h = clampN(Math.round(hours), 1, 12);
+  return {
+    filters: [
+      { filter_type: "FILTER_TYPE_INSTRUMENT_TYPE", predicate: "=", values: ["STOCK"] },
+      { filter_type: "FILTER_TYPE_LAST", predicate: "BETWEEN", values: [String(o.overnightMinPrice), String(o.overnightMaxPrice)] },
+      { expression: ON_CHG, predicate: ">=", values: [String(o.overnightMinChg)], display_title: "ON chg" },
+      { expression: `turnover(candleCount=${h}, candlePeriod="1h", session="all")`, predicate: ">=", values: [String(o.overnightMinDollarVol)], display_title: "ON $" },
+    ],
+    columns: [
+      { display_name: "Reg close", expression: 'price(session="regular")' },
+      { display_name: "ON vol", expression: `volume(candleCount=${h}, candlePeriod="1h", session="all")` },
+      { display_name: "Low 15m", expression: LOW15 },
+      { display_name: "High 15m", expression: HI15 },
+      { display_name: "Last at", expression: "tradeAllDay.time" },
+      { display_name: "Float", expression: "fundamental.sharesFloat" },
+      ...HALT_COLS,
+    ],
+  };
+}
+export type NightRow = Row & { onChg: number | null; onDollars: number | null; regClose: number | null; onVol: number | null };
+export function toNightRow(r: any): NightRow {
+  const c = (r && r.columns) || {};
+  return { ...toRow(r), onChg: num(c["ON chg"]), onDollars: num(c["ON $"]), regClose: num(c["Reg close"]), onVol: num(c["ON vol"]), lastAt: haltMs(num(c["Last at"])) };
+}
+export function toNightRows(res: any): NightRow[] { const d = scanResult(res); return (Array.isArray(d.results) ? d.results : []).map(toNightRow).filter((x: NightRow) => x.t); }
+// The mover rule on one scan row: "" qualifies, otherwise the first failing rule (logged as night_<why>).
+export function nightCheck(x: NightRow, o: NightCfg, now: number): string {
+  if (noCall(x.t, x.name)) return "nocall";
+  if (halted(x)) return "halt";
+  if (!x.p || !x.regClose || !(x.regClose > 0)) return "no_data";
+  if (x.lastAt === null || x.lastAt === undefined || now - x.lastAt > o.overnightFreshMin * 60000) return "stale";
+  if (!freshPrice(x)) return "bad_print";
+  if (x.p < o.overnightMinPrice || x.p > o.overnightMaxPrice) return "price";
+  const chg = x.p / x.regClose - 1;
+  if (chg > 3) return "bad_print";
+  if (chg < o.overnightMinChg) return "chg";
+  if ((x.onDollars ?? 0) < o.overnightMinDollarVol) return "dollars";
+  return "";
+}
+// get_equity_quotes for the night: the live price (the newer of the regular and the extended/overnight trade), a two-sided spread as a share
+// of the mid, the regular session's last trade (rc: the regular close overnight) and the time of the price.
+export type LiveQ = { p: number | null; bid: number | null; ask: number | null; spread: number | null; halted: boolean; rc: number | null; at: number | null };
+export function nightQuotes(res: any): Record<string, LiveQ> {
+  const out: Record<string, LiveQ> = {};
+  for (const x of quoteRows(res)) {
+    const ok = !!x.bid && !!x.ask && (x.ask as number) >= (x.bid as number);
+    out[x.t] = { p: x.p, bid: x.bid ?? null, ask: x.ask ?? null, spread: ok ? ((x.ask as number) - (x.bid as number)) / (((x.ask as number) + (x.bid as number)) / 2) : null, halted: !!x.status, rc: x.rc ?? null, at: x.lastAt ?? null };
+  }
+  return out;
+}
+// The live check right before an overnight ping: a two-sided quote, the spread at most overnightMaxSpread, a trade within overnightFreshMin,
+// and (movers, minChg set) still up minChg from the regular close at the live price.
+export function nightLive(q: LiveQ | undefined, o: NightCfg, now: number, regClose: number | null, minChg: number | null): { why: string; p: number | null; chg: number | null } {
+  if (!q) return { why: "no_quote", p: null, chg: null };
+  if (q.halted) return { why: "halt", p: q.p, chg: null };
+  if (q.spread === null) return { why: "no_quote", p: q.p, chg: null };
+  if (q.spread > o.overnightMaxSpread) return { why: "spread", p: q.p, chg: null };
+  if (!q.p || q.at === null || now - q.at > o.overnightFreshMin * 60000) return { why: "stale", p: q.p, chg: null };
+  const rc = regClose && regClose > 0 ? regClose : q.rc, chg = rc && rc > 0 ? q.p / rc - 1 : null;
+  if (minChg !== null && (chg === null || chg < minChg)) return { why: "faded", p: q.p, chg };
+  return { why: "", p: q.p, chg };
+}
+// Overnight bursts: the v15 rule adapted to overnight liquidity. The burst scan with the overnight thresholds and price range (plus the time
+// of the last trade), then up overnightBurstPct over the last 5 one-minute candles on overnightBurstVolX its normal volume with
+// overnightBurstDollarVol traded, near the window high, the last trade matching the candle and under 3 minutes old. No float rule (the 24 Hour
+// Market list is mostly larger companies) and no prior-close rule. Quiet names' 1-minute candles can sit minutes apart overnight, so a
+// "5-minute" window may span longer: the Lab grades these before they are trusted.
+export function nightBurstCfg(o: NightCfg, bc: BurstCfg = BURST_DEFAULTS): BurstCfg {
+  return { ...bc, burstScanPct: o.overnightBurstScanPct, burstScanDollarVol: o.overnightBurstScanDollarVol, burstMinPrice: o.overnightMinPrice, burstMaxPrice: o.overnightMaxPrice,
+    burstPct: o.overnightBurstPct, burstVolX: o.overnightBurstVolX, burstMinDollarVol: o.overnightBurstDollarVol, burstNearHigh: o.overnightBurstNearHigh,
+    burstMaxSpread: o.overnightMaxSpread, burstFillMins: o.overnightFillMins };
+}
+export function nightBurstScan(nbc: BurstCfg, band?: [number, number]) {
+  const q = burstScan(nbc, band);
+  return { filters: q.filters, columns: [...q.columns, { display_name: "Last at", expression: "tradeAllDay.time" }] };
+}
+export function toNightBurstRows(res: any): BurstRow[] {
+  const d = scanResult(res);
+  return (Array.isArray(d.results) ? d.results : []).map((r: any) => ({ ...toBurstRow(r), lastAt: haltMs(num(r?.columns?.["Last at"])) })).filter((x: BurstRow) => x.t);
+}
+export function nightBurstCheck(x: BurstRow, nbc: BurstCfg, now: number): BurstCheck {
+  const c1 = x.c1, c6 = x.c6, w = Math.max(1, Math.round(nbc.burstWindow)), k = Math.max(1, Math.round(nbc.burstBaseCandles));
+  const pct = c1 && c6 ? c1 / c6 - 1 : null;
+  const prior = x.v5 !== null && x.v35 !== null ? Math.max(0, x.v35 - x.v5) / k : null;
+  const volX = prior === null || x.v5 === null ? null : prior > 0 ? x.v5 / (w * prior) : x.v5 > 0 ? 999 : 0;
+  const he = haltMs(x.haltEnd);
+  const res = (why: string): BurstCheck => ({ ok: !why, why, pct, volX, dollars: x.dollars5, base: x.lo6 });
+  if (noCall(x.t, x.name)) return res("nocall");
+  if (halted(x) || (he !== null && now - he < nbc.burstHaltMins * 60000)) return res("halt");
+  if (!c1 || !c6 || x.hi6 === null || x.v5 === null || x.v35 === null) return res("no_data");
+  if (x.lastAt === null || x.lastAt === undefined || now - x.lastAt > 3 * 60000) return res("stale");
+  if (pct === null || pct < nbc.burstPct) return res("pct");
+  if (pct > nbc.burstMaxPct) return res("bad_print");
+  if (volX === null || volX < nbc.burstVolX) return res("volx");
+  if ((x.dollars5 ?? 0) < nbc.burstMinDollarVol) return res("dollars");
+  if (c1 < nbc.burstMinPrice || c1 > nbc.burstMaxPrice) return res("price");
+  if (c1 < nbc.burstNearHigh * x.hi6) return res("fading");
+  if (x.p === null || Math.abs(x.p - c1) / c1 > nbc.burstLastTol) return res("last_mismatch");
+  return res("");
+}
+// get_equity_tradability (read-only): all_day_tradability "tradable" = on the 24 Hour Market list. Dec 8: AAPL tradable; JEM and RETO not,
+// though both print overnight on other venues (their overnight_volume in get_equity_fundamentals is not eligibility). Cached in
+// ledger.tradability for overnightTradTtlH hours.
+export type Trad = { t: string; allDay: boolean; tradeable: boolean; state: string | null; halts: string[] };
+export function parseTradability(res: any): Trad[] {
+  const list = res?.data?.results || res?.results || [];
+  const out: Trad[] = [];
+  for (const it of Array.isArray(list) ? list : []) {
+    const t = String(it?.symbol || "").toUpperCase();
+    if (!t) continue;
+    const halts = Array.isArray(it.internal_halt_sessions) ? it.internal_halt_sessions.map((z: unknown) => String(z)) : [];
+    out.push({ t, allDay: it.all_day_tradability === "tradable", tradeable: it.tradeable !== false, state: it.state ? String(it.state) : null, halts });
+  }
+  return out;
+}
+export function eligible24(z: Trad | null | undefined): boolean { return !!z && z.allDay && z.tradeable && (z.state ?? "active") === "active" && !z.halts.some((h) => /all.?day|overnight|24/i.test(h)); }
+// The night's state (ledger.kv 'night'), keyed by its trading date. base: what he held when the night started (a ticker missing from it is
+// a trade opened tonight); trades: managed overnight like after-hours day trades; n: opportunity pings sent; losses/entries count toward the
+// trading day's limits (nightCarry hands them to the day session at 6:00 AM).
+export type Night = { date: string; trades: Record<string, Trade>; armed: Armed[]; base: Record<string, number>; losses: number; entries: number; stopped: boolean; n: number;
+  pinged?: Record<string, BurstMark>; burstLog?: Record<string, BurstMark>; lastMovers?: number; closed?: Record<string, number>; seeded?: string[]; started?: number;
+  atr?: Record<string, number>; atrAt?: number };
+// A new night: what he holds now, and the day trades still open from the session that just ended (day.date = the calendar day before the
+// night's trading date) on stocks that trade overnight, so their stops, targets and trails carry on. A Sunday night seeds nothing: Friday's
+// positions are swing holdings by then.
+export function newNight(date: string, held: Pos[], day: { date?: string; trades?: Record<string, Trade> } | null, ok: (t: string) => boolean, now: number): Night {
+  const trades: Record<string, Trade> = {}, seeded: string[] = [];
+  if (day && day.date === addDays(date, -1)) for (const p of held) { const tr = day.trades?.[p.t]; if (tr && ok(p.t)) { trades[p.t] = { ...tr, xh: "night" }; seeded.push(p.t); } }
+  return { date, trades, armed: [], base: Object.fromEntries(held.map((p) => [p.t, p.qty])), losses: 0, entries: 0, stopped: false, n: 0, seeded, started: now };
+}
+// 6:00 AM: the trading day's first run takes over the night's open trades (still held) with a fresh closeout state, the night's mover plans
+// (planFor uses them for a pre-market fill; overnight burst plans are session-bound) and the night's stops and entries, which count toward the
+// day's limits (the overnight session is part of that trading day). Nothing happened overnight: null, and the day starts exactly as before.
+export function nightCarry(nt: Night | null | undefined, today: string, held: Set<string>): { trades: Record<string, Trade>; armed: Armed[]; losses: number; entries: number; stopped: boolean } | null {
+  if (!nt || nt.date !== today) return null;
+  const trades: Record<string, Trade> = {};
+  for (const [t, tr] of Object.entries(nt.trades || {})) if (held.has(t)) trades[t] = { ...tr, xh: "night", closeWarned: false, postWarned: false, stopTold: false };
+  const armed = (nt.armed || []).filter((a) => a.mode === "xh");
+  if (!Object.keys(trades).length && !armed.length && !((nt.losses ?? 0) > 0) && !((nt.entries ?? 0) > 0)) return null;
+  return { trades, armed, losses: nt.losses ?? 0, entries: nt.entries ?? 0, stopped: !!nt.stopped };
+}
+export type NightKind = "mover" | "burst";
+// Ping-time gates on a qualifying overnight move: log-only switches, his daily loss limit and entry cap (counted for the night), the per-night cap.
+export function nightGate(phase: NightPhase, kind: NightKind, nt: { stopped?: boolean; entries?: number; n?: number }, o: NightCfg, maxBuys: number): string | null {
+  if (!o.overnightPing) return "log_only";
+  if (kind === "mover" && phase === "early24" && !o.overnightEarlyPing) return "log_only";
+  if (kind === "burst" && (phase === "early24" ? !o.overnightBurstEarlyPing : !o.overnightBurstPing)) return "log_only";
+  if (nt.stopped) return "daily_stop";
+  if ((nt.entries ?? 0) >= maxBuys) return "max_buys";
+  if ((nt.n ?? 0) >= o.overnightMax) return "cap";
+  return null;
+}
+// One overnight ping per move: the same ticker again only after overnightGapMin and overnightRealertPct higher; never on an open trade or a holding.
+export function nightDedupe(nt: { trades?: Record<string, unknown>; pinged?: Record<string, BurstMark> }, t: string, now: number, p: number, o: NightCfg, held: Set<string>): string | null {
+  if (nt.trades?.[t]) return "open_trade";
+  if (held.has(t)) return "held";
+  const b = nt.pinged?.[t];
+  if (b && now - b.at < o.overnightGapMin * 60000) return "gap";
+  if (b && p < (1 + o.overnightRealertPct) * b.p) return "not_higher";
+  return null;
+}
+export function nightNote(nt: { pinged?: Record<string, BurstMark>; n: number }, t: string, now: number, p: number) { (nt.pinged ??= {})[t] = { at: now, p }; nt.n = (nt.n ?? 0) + 1; }
+// Overnight orders are whole shares: with a fractional position the SELL ping says how many can go now.
+export function wholeNote(qty: number): string {
+  const w = Math.floor(qty + 1e-9), f = Math.round((qty - w) * 10000) / 10000;
+  return f > 0 && w >= 1 ? ` Overnight orders are whole shares: sell ${w} now; the last ${f} of a share can only be sold in regular hours.` : "";
+}
+// Sell warnings overnight on a 24 Hour Market holding he carried in (not a managed trade), only on news since the close: the loss line crossed
+// overnight, or overnightDropPct under the regular close. Each fires once a night (the caller dedupes).
+export function nightHoldSignals(p: Pos, x: Row | undefined, regClose: number | null, lossPct: number, dropPct = 0.04): Ping[] {
+  if (noCall(p.t, x?.name) || !x || !x.p) return [];
+  const price = x.p, out: Ping[] = [], lim = sellLimit(x.bid, price);
+  const line = p.avg ? rnd(p.avg * (1 - lossPct / 100)) : null, fromCost = p.avg ? (price / p.avg - 1) * 100 : null;
+  const costTxt = fromCost !== null ? ` You're ${fromCost >= 0 ? "up" : "down"} ${Math.abs(fromCost).toFixed(1)}% from your ${money(p.avg)} cost.` : "";
+  const how = ` Overnight (24 Hour Market): only limit orders for whole shares run now; to sell, use a limit at ${px(lim)}${x.bid ? `, just under the ${px(x.bid)} bid` : ""}.`;
+  if (line && price <= line && (regClose === null || regClose > line)) {
+    out.push({ t: p.t, kind: "loss_line", priority: 5, tags: ["rotating_light"], price, title: `Loss line hit overnight: ${p.t} down ${Math.abs(fromCost ?? 0).toFixed(1)}%`,
+      body: `${p.t} is ${px(price)}, under your ${money(line)} loss line (${lossPct}% below your ${money(p.avg)} cost). Sell, or decide your exit now. Don't average down.${how}` });
+  }
+  if (regClose && regClose > 0 && price <= regClose * (1 - dropPct)) {
+    out.push({ t: p.t, kind: "night_drop", priority: 4, tags: ["chart_with_downwards_trend"], price, title: `${p.t} down ${((1 - price / regClose) * 100).toFixed(1)}% overnight`,
+      body: `${p.t} ${px(price)}, ${((1 - price / regClose) * 100).toFixed(1)}% under its ${px(regClose)} regular close.${costTxt} Overnight prices are thin and can snap back, so decide your exit now.${how}` });
+  }
+  return out;
+}
+export type NightTxt = { graded: number; need: number; phase: NightPhase };
+function nightWhere(phase: NightPhase) { return phase === "early24" ? "24 Hour Market pre-market (only 24 Hour Market stocks trade until 6:00 AM)" : "the 24 Hour Market overnight session"; }
+// "Untested so far" until the Lab has graded o.need overnight pings, and the thin-market warning.
+export function nightTail(o: NightTxt) { return (o.graded >= o.need ? "" : ` Untested so far: the Lab has graded ${o.graded} of the ${o.need} overnight pings it wants before trusting these.`) + " Overnight trading is thin: spreads run wide and moves fade fast."; }
+function nightNews(x: NewsFields) {
+  const news = x.catalyst ? ` News: ${x.catalyst}${x.catalystSrc ? ` (${x.catalystSrc}${x.catalystAge !== null && x.catalystAge !== undefined ? ", " + ago(x.catalystAge) : ""})` : ""}.` : x.newsChecked ? " No fresh news found: be careful, this may be pure hype." : "";
+  return news + (x.dilution ? ` Warning: recent share-offering news (${x.dilution}); offerings often cap or sink these moves.` : "");
+}
+export function nightMoverPing(x: NightRow & NewsFields, p: number, chg: number, plan: XhPlan | null, planTxt: string, o: NightTxt): Ping {
+  const bits = [`up ${pctTxt(chg)}% from its ${px(x.regClose)} regular close`];
+  if (x.onDollars) bits.push(`${usdCompact(x.onDollars)} traded since 7:00 PM`);
+  if (x.float) bits.push(`${compact(x.float)}-share float`);
+  return { t: x.t, kind: "night_mover", priority: 4, tags: ["crescent_moon", "rocket"], price: p, ...(plan ? { entry: plan.entry, stop: plan.stop, target: plan.target } : {}),
+    title: `Overnight mover: ${x.t} +${pctTxt(chg)}% at ${px(p)}`,
+    body: `${x.t} ${px(p)}, ${bits.join(", ")}, in ${nightWhere(o.phase)}.${nightNews(x)} ${planTxt}${nightTail(o)}`,
+    extra: { chg: Math.round(chg * 10000) / 10000, dollars: x.onDollars, mode: "night", sess: o.phase } };
+}
+export function nightBurstPing(x: BurstRow & NewsFields, chk: BurstCheck, pl: BurstPlan, nbc: BurstCfg, mult: number, o: NightTxt): Ping {
+  const usd = (v: number) => money(v, Math.abs(v) < 10 ? 2 : 0), w = Math.max(1, Math.round(nbc.burstWindow));
+  const half = Math.abs(mult - 0.5) < 1e-9 ? "Half size" : `${Math.round(mult * 100)}% size`;
+  const size = pl.shares < 1 ? "Your buying power can't cover a share right now."
+    : `${half} (your extended-hours rule): ${pl.shares} shares (${usd(pl.dollars)})${pl.short ? ", capped by your buying power" : ""}, risking about ${usd(pl.riskUsd)}.`;
+  const vx = chk.volX ?? 0, vol = vx >= 999 ? "Volume out of nowhere (nothing traded in the half hour before)" : `${Math.round(vx)}x its normal volume`;
+  const tail = (pl.tied ? " " + cashLine(pl.tied) : "") + (pl.paper ? " Paper trade only: your account is under $10." : "");
+  return { t: x.t, kind: "night_burst", priority: pl.paper ? 2 : 4, tags: ["crescent_moon", "zap"], price: x.c1, entry: pl.limit, stop: pl.stop, target: pl.target,
+    title: (pl.paper ? "Paper " : "") + `Overnight burst: ${x.t} +${Math.round((chk.pct ?? 0) * 100)}% in ${w} min at ${p4(x.c1)}`,
+    body: `Buy limit ${p4(pl.limit)}, no higher (limit orders for whole shares only): don't chase above it, cancel if not filled in ${nbc.burstFillMins} minutes. ` +
+      `Stop ${p4(pl.stop)} (-${Math.round(pl.stopPct * 100)}%): Robinhood won't run a stop order overnight, so my SELL ping is your stop: sell the moment I ping. ${size} ` +
+      `Sell half at ${p4(pl.target)} (+${fmtR(nbc.burstPartR)}R), then I'll trail the rest and ping you to sell. ${vol}: ${usdCompact(chk.dollars ?? 0)} traded in the last ${w} minutes in ${nightWhere(o.phase)}.` +
+      `${nightNews(x)}${tail}${nightTail(o)}`,
+    extra: { rv: chk.volX === null ? null : Math.round(chk.volX * 10) / 10, chg: chk.pct === null ? null : Math.round(chk.pct * 10000) / 10000, dollars: chk.dollars, paper: pl.paper, mode: "night_burst", sess: o.phase } };
+}
+// The daily limit, overnight: after maxLossesPerDay stops tonight, no more overnight buy pings (the stops also count toward the trading day).
+export function nightStopPing(losses: number, max: number): Ping {
+  return { t: "", kind: "daily_stop", priority: 4, tags: ["no_entry"], title: "Overnight limit hit: no more overnight buys",
+    body: `${losses} stops hit tonight. Your rule is to stop after ${max} losses, so overnight buy pings are paused, and they count toward the coming trading day's limit. Sell warnings keep coming.` };
+}
+// Grading horizon for an overnight plan: the next 8:15 AM CT (before the regular open), from the CT clock at the signal.
+export function nightEndAt(at: number): number { const m = ctNow(new Date(at)).mins; return at + ((m >= 495 ? 1440 - m + 495 : 495 - m) * 60000); }

@@ -1410,3 +1410,275 @@ Deno.test("v16.3 closeout pings don't repeat their title in the body", () => {
   const post = dayTradeSignals(tr, row({ p: 10.1, bid: 10.08 }), 1125, 900, { phase: "post", postEnd: 1140 })[0];
   assert(post.title === "Sell XYZ: after-hours ends in 15 minutes" && !post.body.toLowerCase().includes("ends in 15 minutes"), post.body);
 });
+
+// ---------- v17 overnight: 24/5 coverage (Dec 8 2026) ----------
+import { addDays, isTradingDay, nightOf, NIGHT_DEFAULTS, nightCfgOf, nightHours, nightScan, toNightRows, nightCheck, nightQuotes, nightLive, nightBurstCfg, nightBurstScan,
+  toNightBurstRows, nightBurstCheck, parseTradability, eligible24, newNight, nightCarry, nightGate, nightDedupe, nightNote, wholeNote, nightHoldSignals, nightTail,
+  nightMoverPing, nightBurstPing, nightStopPing, nightEndAt, HOLIDAYS, EARLY, ctNow, type Night, type Trade } from "../scanner/logic.ts";
+
+Deno.test("v17 session: the day-session fields are exactly v16's for every minute of a week, a holiday week and an early close", () => {
+  // the v16 formula, verbatim
+  const v16 = (d: Date) => {
+    const c = ctNow(d), close = EARLY.includes(c.date) ? 720 : 900, postEnd = close + 240, m = c.mins;
+    if (c.wd === "Sat" || c.wd === "Sun" || HOLIDAYS.includes(c.date)) return { open: false, pre: false, early: false, post: false, close, postEnd };
+    return { open: m >= 510 && m < close, pre: m >= 360 && m < 510, early: m >= 180 && m < 360, post: m >= close && m < postEnd, close, postEnd };
+  };
+  for (const start of ["2026-12-06T06:00:00Z", "2026-12-20T06:00:00Z", "2026-12-27T06:00:00Z", "2027-06-06T05:00:00Z"]) {
+    for (let i = 0; i < 7 * 1440; i++) {
+      const d = new Date(Date.parse(start) + i * 60000), s = session(d);
+      assertEquals({ open: s.open, pre: s.pre, early: s.early, post: s.post, close: s.close, postEnd: s.postEnd }, v16(d), d.toISOString());
+    }
+  }
+});
+
+Deno.test("v17 session: overnight 7 PM-3 AM CT on Sunday-Thursday nights, never into a holiday; night = the trading date", () => {
+  const at = (iso: string) => { const s = session(new Date(iso)); return [s.overnight, s.night]; };
+  assertEquals(at("2026-12-07T00:59:00Z"), [false, null]);            // Sun 6:59 PM
+  assertEquals(at("2026-12-07T01:00:00Z"), [true, "2026-12-07"]);     // Sun 7:00 PM: Monday's overnight session
+  assertEquals(at("2026-12-07T08:59:00Z"), [true, "2026-12-07"]);     // Mon 2:59 AM
+  assertEquals(at("2026-12-07T09:00:00Z"), [false, "2026-12-07"]);    // Mon 3:00 AM: 24 Hour Market pre-market (early)
+  assertEquals(session(new Date("2026-12-07T09:00:00Z")).early, true);
+  assertEquals(at("2026-12-07T11:59:00Z"), [false, "2026-12-07"]);    // 5:59 AM
+  assertEquals(at("2026-12-07T12:00:00Z"), [false, null]);            // 6:00 AM: the day session
+  assertEquals(at("2026-12-09T00:59:00Z"), [false, null]);            // Tue 6:59 PM (after-hours)
+  assertEquals(session(new Date("2026-12-09T00:59:00Z")).post, true);
+  assertEquals(at("2026-12-09T01:00:00Z"), [true, "2026-12-09"]);     // Tue 7:00 PM: Wednesday's session (tonight)
+  assertEquals(at("2026-12-11T01:00:00Z"), [true, "2026-12-11"]);     // Thu 7:00 PM: Friday's session
+  assertEquals(at("2026-12-11T08:30:00Z"), [true, "2026-12-11"]);     // Fri 2:30 AM
+  assertEquals(at("2026-12-12T01:00:00Z"), [false, null]);            // Fri 7:00 PM: no Friday-night session
+  assertEquals(at("2026-12-12T08:00:00Z"), [false, null]);            // Sat 2:00 AM
+  assertEquals(at("2026-12-13T01:00:00Z"), [false, null]);            // Sat 7:00 PM
+  assertEquals(at("2026-12-24T01:00:00Z"), [true, "2026-12-24"]);     // Wed Dec 23 7 PM into the Dec 24 early close: runs
+  assertEquals(at("2026-12-25T01:00:00Z"), [false, null]);            // Thu Dec 24 7 PM: into Christmas, no session
+  assertEquals(at("2026-12-25T09:30:00Z"), [false, null]);            // Christmas 3:30 AM: no pre-market
+  assertEquals(at("2026-12-28T01:00:00Z"), [true, "2026-12-28"]);     // Sun Dec 27 7 PM
+  assertEquals(at("2027-01-01T01:00:00Z"), [false, null]);            // Thu Dec 31 7 PM: into New Year's Day
+  assertEquals(at("2027-01-18T01:00:00Z"), [false, null]);            // Sun Jan 17 7 PM: into MLK Day
+  assertEquals(at("2027-01-19T01:00:00Z"), [true, "2027-01-19"]);     // the holiday evening into Tuesday: runs
+  assertEquals(at("2027-06-01T00:00:00Z"), [true, "2027-06-01"]);     // CDT: Mon May 31 (Memorial Day) 7 PM = 00:00 UTC, into Tuesday
+  assertEquals(at("2027-06-01T07:59:00Z"), [true, "2027-06-01"]);     // CDT 2:59 AM
+  assertEquals(at("2027-06-01T08:00:00Z"), [false, "2027-06-01"]);    // CDT 3:00 AM: early
+  // the v14 phases don't change: phaseOf never says "overnight"
+  assertEquals(phaseOf(session(new Date("2026-12-07T01:00:00Z"))), "closed");
+  assertEquals([addDays("2026-12-31", 1), addDays("2026-03-01", -1), isTradingDay("2026-12-25"), isTradingDay("2026-12-26"), isTradingDay("2026-12-28")], ["2027-01-01", "2026-02-28", false, false, true]);
+  assertEquals(nightOf({ date: "2026-12-08", mins: 1139 }), null);
+  assertEquals(nightOf({ date: "2026-12-08", mins: 1140 }), { date: "2026-12-09", phase: "overnight" });
+  assertEquals(nightOf({ date: "2026-12-09", mins: 200 }), { date: "2026-12-09", phase: "early24" });
+});
+
+Deno.test("v17 night config: defaults, wrong types keep defaults, floors and ceilings", () => {
+  assertEquals(nightCfgOf({}), NIGHT_DEFAULTS);
+  const c = nightCfgOf({ overnightMax: 50, overnightEvery: 0, overnightCalls: 40, overnightMaxSpread: 0.5, overnightMinPrice: 0.1, overnightMinChg: 0.001, overnightMinDollarVol: 10,
+    overnightPing: "yes", overnightBurstPct: 0.01, overnightFreshMin: 0, overnightGapMin: 1, overnight: false, overnightMinDollarVolX: 1 });
+  assertEquals([c.overnightMax, c.overnightEvery, c.overnightCalls, c.overnightMaxSpread, c.overnightMinPrice, c.overnightMinChg, c.overnightMinDollarVol, c.overnightPing, c.overnightBurstPct, c.overnightFreshMin, c.overnightGapMin, c.overnight],
+    [12, 1, 12, 0.05, 0.5, 0.03, 25000, true, 0.03, 1, 5, false]);
+  assertEquals(nightCfgOf({ overnightMax: "4" }).overnightMax, 4, "numeric strings count");
+  assertEquals([NIGHT_DEFAULTS.overnightMax, NIGHT_DEFAULTS.overnightBurstEarlyPing, NIGHT_DEFAULTS.overnightTestedN], [6, false, 10]);
+  assertEquals([nightHours(1140), nightHours(1199), nightHours(1200), nightHours(0), nightHours(179), nightHours(180), nightHours(359)], [1, 1, 2, 6, 8, 9, 11]);
+});
+
+Deno.test("v17 overnight movers: one scan; fresh, real moves on real overnight volume only (live AVAV/MODD/SNPS shapes, Dec 8)", () => {
+  const q = nightScan(NIGHT_DEFAULTS, 3);
+  assertEquals(q.filters.map((f: any) => f.expression ?? f.filter_type), ["FILTER_TYPE_INSTRUMENT_TYPE", "FILTER_TYPE_LAST", 'tradeAllDay.price / price(session="regular") - 1', 'turnover(candleCount=3, candlePeriod="1h", session="all")']);
+  assertEquals([q.filters[1].values, q.filters[2].values, q.filters[3].values], [["1", "500"], ["0.1"], ["100000"]]);
+  assertEquals(q.columns.map((c) => c.display_name), ["Reg close", "ON vol", "Low 15m", "High 15m", "Last at", "Float", "Status", "Halt end"]);
+  const now = Date.parse("2026-12-09T03:10:00Z");
+  const res = { data: { result: { total_items: 4, results: [
+    { ticker: "AVAV", columns: { Last: "115", "Reg close": "104.67", "ON chg": "0.0987", "ON $": "3.68e+05", "ON vol": "3200", "Low 15m": "112", "High 15m": "116", "Last at": String(now - 60000), Status: "Regular", "Halt end": "0", Name: "AeroVironment", Float: "4.9e7" } },
+    { ticker: "MODD", columns: { Last: "2.0459", "Reg close": "1.54", "ON chg": "0.3285", "ON $": "7.5e+05", "Low 15m": "1.48", "High 15m": "1.54", "Last at": "1.796646908466e+12", Status: "Regular" } },
+    { ticker: "NAVN", columns: { Last: "32.6", "Reg close": "28.74", "ON chg": "0.134", "ON $": "4.9e+06", "Low 15m": "32.1", "High 15m": "32.9", "Last at": String(now - 120000), Status: "Regular", Float: "1.2e8" } },
+    { ticker: "ANT", columns: { Last: "80", "Reg close": "70", "ON chg": "0.14", "ON $": "9e+06", "Low 15m": "79", "High 15m": "81", "Last at": String(now), Status: "Regular" } },
+  ] } } };
+  const rows = toNightRows(res);
+  assertEquals(rows.map((x) => [x.t, x.regClose, x.onDollars, x.lastAt]), [["AVAV", 104.67, 368000, now - 60000], ["MODD", 1.54, 750000, 1796646908466], ["NAVN", 28.74, 4900000, now - 120000], ["ANT", 70, 9000000, now]]);
+  assertEquals(rows.map((x) => nightCheck(x, NIGHT_DEFAULTS, now)), ["chg", "stale", "", "nocall"], "AVAV +9.9% < 10%; MODD's print is a day old; ANT never");
+  const n = rows[2];
+  assertEquals(nightCheck({ ...n, p: 40 }, NIGHT_DEFAULTS, now), "bad_print", "a print 20% over the 15-minute high");
+  assertEquals(nightCheck({ ...n, onDollars: 50000 }, NIGHT_DEFAULTS, now), "dollars");
+  assertEquals(nightCheck({ ...n, status: "Halted" }, NIGHT_DEFAULTS, now), "halt");
+  assertEquals(nightCheck({ ...n, p: 0.8, regClose: 0.6, low15: 0.79, high15: 0.81 }, NIGHT_DEFAULTS, now), "price");
+  assertEquals(nightCheck({ ...n, regClose: null }, NIGHT_DEFAULTS, now), "no_data");
+  assertEquals(nightCheck({ ...n, lastAt: now - 21 * 60000 }, NIGHT_DEFAULTS, now), "stale");
+  assertEquals(nightCheck({ ...n, p: 130, regClose: 30, low15: 129, high15: 131 }, NIGHT_DEFAULTS, now), "bad_print", "+333%");
+});
+
+Deno.test("v17 live quotes: the newer trade, a two-sided spread, the regular close; nightLive's verdicts", () => {
+  const now = Date.parse("2026-12-08T21:09:30Z");
+  const res = { data: { results: [
+    { quote: { symbol: "AVAV", last_trade_price: "104.67", venue_last_trade_time: "2026-12-08T20:59:59.807Z", last_non_reg_trade_price: "114.4382", venue_last_non_reg_trade_time: "2026-12-08T21:09:13.713Z", adjusted_previous_close: "99.59", bid_price: "114.75", ask_price: "115.79", state: "active" } },
+    { quote: { symbol: "NAVN", last_trade_price: "28.77", venue_last_trade_time: "2026-12-08T20:59:59.931Z", last_non_reg_trade_price: "32.5868", venue_last_non_reg_trade_time: "2026-12-08T21:09:10.427Z", adjusted_previous_close: "29.21", bid_price: "32.50", ask_price: "32.86", state: "active" } },
+    { quote: { symbol: "MODD", last_trade_price: "1.4901", venue_last_trade_time: "2026-12-08T20:59:53Z", last_non_reg_trade_price: "1.52", venue_last_non_reg_trade_time: "2026-12-08T21:00:00.575Z", adjusted_previous_close: "1.77", bid_price: "1.33", ask_price: "1.96", state: "active" } },
+    { quote: { symbol: "HLT", last_trade_price: "5", venue_last_trade_time: "2026-12-08T20:59:53Z", bid_price: "4.9", ask_price: "5", state: "halted" } },
+  ] } };
+  const q = nightQuotes(res);
+  assertEquals([q.AVAV.p, q.AVAV.rc, q.AVAV.at, Math.round(q.AVAV.spread! * 10000) / 10000], [114.4382, 104.67, Date.parse("2026-12-08T21:09:13.713Z"), 0.009]);
+  assertEquals(nightLive(q.NAVN, NIGHT_DEFAULTS, now, 28.74, 0.10).why, "", "NAVN still +13% on a 1.1% spread");
+  assertEquals(Math.round(nightLive(q.NAVN, NIGHT_DEFAULTS, now, 28.74, 0.10).chg! * 1000) / 1000, 0.134);
+  assertEquals(nightLive(q.AVAV, NIGHT_DEFAULTS, now, 104.67, 0.10).why, "faded", "AVAV at the live $114.44 is +9.3% from $104.67: under 10%");
+  assertEquals(nightLive(q.AVAV, NIGHT_DEFAULTS, now, 104.67, 0.09).why, "");
+  assertEquals(nightLive(q.MODD, NIGHT_DEFAULTS, now, 1.54, 0.10).why, "spread", "38% wide");
+  assertEquals(nightLive(q.HLT, NIGHT_DEFAULTS, now, null, null).why, "halt");
+  assertEquals(nightLive(undefined, NIGHT_DEFAULTS, now, null, null).why, "no_quote");
+  assertEquals(nightLive(q.NAVN, NIGHT_DEFAULTS, now + 25 * 60000, 28.74, 0.10).why, "stale");
+  assertEquals(nightLive(q.NAVN, NIGHT_DEFAULTS, now, null, 0.10).why, "", "no scan close: the quote's regular last trade");
+});
+
+Deno.test("v17 overnight bursts: the v15 rule on overnight liquidity, fresh trades only, no float rule", () => {
+  const nbc = nightBurstCfg(NIGHT_DEFAULTS, BURST_DEFAULTS);
+  assertEquals([nbc.burstPct, nbc.burstVolX, nbc.burstMinDollarVol, nbc.burstScanPct, nbc.burstScanDollarVol, nbc.burstMinPrice, nbc.burstMaxPrice, nbc.burstMaxSpread, nbc.burstFillMins, nbc.burstWindow, nbc.burstPartR],
+    [0.08, 5, 50000, 0.05, 20000, 1, 500, 0.02, 5, 5, 2]);
+  const q = nightBurstScan(nbc);
+  assertEquals(q.filters[2].expression, 'close(candleCount=1, candlePeriod="1m", session="all") >= 1.05 * close(candleCount=6, candlePeriod="1m", session="all")');
+  assertEquals([q.filters[1].values, q.filters[3].values], [["1", "500"], ["20000"]]);
+  assertEquals(q.columns[q.columns.length - 1], { display_name: "Last at", expression: "tradeAllDay.time" });
+  const now = Date.parse("2026-12-09T04:00:00Z");
+  const [x] = toNightBurstRows({ data: { result: { results: [{ ticker: "SOUN", columns: { Last: "3.24", c1: "3.24", c6: "2.95", hi6: "3.26", lo6: "2.94", v5: "60000", v35: "90000", "$ traded 5m": "190000", Float: "", Status: "Regular", "Halt end": "0", "Last at": String(now - 30000) } }] } } });
+  assertEquals([x.t, x.lastAt, x.float], ["SOUN", now - 30000, null]);
+  const ok = nightBurstCheck(x, nbc, now);
+  assertEquals([ok.ok, ok.why, Math.round(ok.pct! * 1000) / 1000, Math.round(ok.volX! * 10) / 10], [true, "", 0.098, 12], "+9.8% on 12x: qualifies with no float (day bursts would say 'float')");
+  assertEquals(nightBurstCheck({ ...x, lastAt: now - 4 * 60000 }, nbc, now).why, "stale");
+  assertEquals(nightBurstCheck({ ...x, c1: 3.1, p: 3.1 }, nbc, now).why, "pct");
+  assertEquals(nightBurstCheck({ ...x, v35: 300000 }, nbc, now).why, "volx");
+  assertEquals(nightBurstCheck({ ...x, dollars5: 40000 }, nbc, now).why, "dollars");
+  assertEquals(nightBurstCheck({ ...x, hi6: 5 }, nbc, now).why, "fading");
+  assertEquals(nightBurstCheck({ ...x, p: 3.5 }, nbc, now).why, "last_mismatch");
+  assertEquals(nightBurstCheck({ ...x, t: "ANT" }, nbc, now).why, "nocall");
+  assertEquals(nightBurstCheck({ ...x, status: "Halted" }, nbc, now).why, "halt");
+  assertEquals(burstCheck({ ...x, chg: 0.1 }, BURST_DEFAULTS, "reg", 600, 900, now).why, "pct", "the day rule is untouched");
+});
+
+Deno.test("v17 tradability: all_day_tradability is the 24 Hour Market list (live shapes, Dec 8)", () => {
+  const res = { data: { results: [
+    { symbol: "AAPL", state: "active", tradeable: true, fractional_tradability: "tradable", all_day_tradability: "tradable", twenty_four_seven_tradability: "untradable" },
+    { symbol: "JEM", state: "active", tradeable: true, fractional_tradability: "position_closing_only", all_day_tradability: "untradable" },
+    { symbol: "RETO", state: "active", tradeable: true, all_day_tradability: "untradable" },
+    { symbol: "XYZ", state: "active", tradeable: true, all_day_tradability: "tradable", internal_halt_sessions: ["all_day_hours"] },
+    { symbol: "OLD", state: "inactive", tradeable: false, all_day_tradability: "tradable" },
+  ] } };
+  const tr = parseTradability(res);
+  assertEquals(tr.map((z) => [z.t, eligible24(z)]), [["AAPL", true], ["JEM", false], ["RETO", false], ["XYZ", false], ["OLD", false]]);
+  assertEquals(parseTradability({}), []);
+  assertEquals(eligible24(null), false);
+});
+
+Deno.test("v17 night state: a new night seeds the day's open trades on 24 Hour Market stocks; Sunday seeds nothing; 6 AM hands over", () => {
+  const tr = (t: string, o: Partial<Trade> = {}): Trade => ({ t, avg: 10, stop: 9, target: 12, r1: 11, be: false, tgtHit: false, done: false, closeWarned: true, src: "setup", mode: "runner", hi: 10.5, trail: 9, atr: 0.1, postWarned: true, ...o });
+  const held: Pos[] = [{ t: "AAPL", qty: 3, today: 3, avg: 10 }, { t: "JEM", qty: 71, today: 71, avg: 1.35 }, { t: "NVDA", qty: 1, today: 0, avg: 150 }];
+  const day = { date: "2026-12-08", trades: { AAPL: tr("AAPL"), JEM: tr("JEM") } };
+  const ok = (t: string) => t !== "JEM";
+  const n = newNight("2026-12-09", held, day, ok, 1);
+  assertEquals([Object.keys(n.trades), n.trades.AAPL.xh, n.trades.AAPL.stop, n.base, n.seeded, n.n, n.losses], [["AAPL"], "night", 9, { AAPL: 3, JEM: 71, NVDA: 1 }, ["AAPL"], 0, 0]);
+  assertEquals(Object.keys(newNight("2026-12-07", held, { date: "2026-12-04", trades: day.trades }, ok, 1).trades), [], "Monday's night (Sunday 7 PM) after Friday's day");
+  assertEquals(Object.keys(newNight("2026-12-09", held, null, ok, 1).trades), []);
+  // 6:00 AM carry
+  assertEquals(nightCarry(null, "2026-12-09", new Set(["AAPL"])), null);
+  assertEquals(nightCarry({ ...n, trades: {} }, "2026-12-09", new Set(["AAPL"])), null, "nothing happened overnight: the day starts exactly as before");
+  assertEquals(nightCarry(n, "2026-12-10", new Set(["AAPL"])), null, "another day's night");
+  const c = nightCarry({ ...n, losses: 1, entries: 2, armed: [{ t: "SOUN", kind: "limit", entry: 3, stop: 2.8, target: 3.6, at: 1, state: "triggered", paper: false, mode: "xh" }, { t: "BB", kind: "burst", entry: 3, stop: 2.8, target: 3.6, at: 1, state: "triggered", paper: false, mode: "burst" }] }, "2026-12-09", new Set(["AAPL"]))!;
+  assertEquals([Object.keys(c.trades), c.trades.AAPL.xh, c.trades.AAPL.closeWarned, c.trades.AAPL.postWarned, c.trades.AAPL.stopTold, c.armed.map((a) => a.t), c.losses, c.entries, c.stopped], [["AAPL"], "night", false, false, false, ["SOUN"], 1, 2, false]);
+  assertEquals(Object.keys(nightCarry(n, "2026-12-09", new Set())?.trades ?? {}), [], "sold overnight: not carried");
+  assertEquals(nightCarry({ ...n, trades: {}, losses: 2, stopped: true }, "2026-12-09", new Set())!.stopped, true);
+});
+
+Deno.test("v17 night gates and dedupe: log-only switches, limits, the per-night cap, one ping per move", () => {
+  const nt = { stopped: false, entries: 0, n: 0 };
+  assertEquals(nightGate("overnight", "mover", nt, NIGHT_DEFAULTS, 8), null);
+  assertEquals(nightGate("overnight", "burst", nt, NIGHT_DEFAULTS, 8), null, "overnight bursts ping");
+  assertEquals(nightGate("early24", "burst", nt, NIGHT_DEFAULTS, 8), "log_only", "3-6 AM bursts are pre-market bursts: log-only");
+  assertEquals(nightGate("early24", "mover", nt, NIGHT_DEFAULTS, 8), null, "3-6 AM movers ping (24 Hour Market stocks)");
+  assertEquals(nightGate("overnight", "mover", nt, { ...NIGHT_DEFAULTS, overnightPing: false }, 8), "log_only");
+  assertEquals(nightGate("early24", "mover", nt, { ...NIGHT_DEFAULTS, overnightEarlyPing: false }, 8), "log_only");
+  assertEquals(nightGate("overnight", "burst", nt, { ...NIGHT_DEFAULTS, overnightBurstPing: false }, 8), "log_only");
+  assertEquals(nightGate("overnight", "mover", { ...nt, stopped: true }, NIGHT_DEFAULTS, 8), "daily_stop");
+  assertEquals(nightGate("overnight", "mover", { ...nt, entries: 8 }, NIGHT_DEFAULTS, 8), "max_buys");
+  assertEquals(nightGate("overnight", "mover", { ...nt, n: 6 }, NIGHT_DEFAULTS, 8), "cap", "overnightMax 6 a night");
+  const night = { trades: { AAPL: {} }, pinged: {} as Record<string, { at: number; p: number }>, n: 0 };
+  const t0 = 1_000_000_000;
+  assertEquals(nightDedupe(night, "AAPL", t0, 10, NIGHT_DEFAULTS, new Set()), "open_trade");
+  assertEquals(nightDedupe(night, "NVDA", t0, 10, NIGHT_DEFAULTS, new Set(["NVDA"])), "held");
+  assertEquals(nightDedupe(night, "SOUN", t0, 3, NIGHT_DEFAULTS, new Set()), null);
+  nightNote(night, "SOUN", t0, 3);
+  assertEquals([night.n, night.pinged.SOUN], [1, { at: t0, p: 3 }]);
+  assertEquals(nightDedupe(night, "SOUN", t0 + 59 * 60000, 4, NIGHT_DEFAULTS, new Set()), "gap");
+  assertEquals(nightDedupe(night, "SOUN", t0 + 61 * 60000, 3.2, NIGHT_DEFAULTS, new Set()), "not_higher");
+  assertEquals(nightDedupe(night, "SOUN", t0 + 61 * 60000, 3.31, NIGHT_DEFAULTS, new Set()), null);
+  assertEquals([wholeNote(3), wholeNote(14.744717), wholeNote(0.5)], ["", " Overnight orders are whole shares: sell 14 now; the last 0.7447 of a share can only be sold in regular hours.", ""]);
+});
+
+Deno.test("v17 overnight trade management: after-hours rules with limit-order wording, no closeouts; carried trades get the 8:30 stop ping", () => {
+  const p: Pos = { t: "XYZ", qty: 10, today: 10, avg: 10 };
+  const tr = newTrade(p, row({ atr: 0.05 }), { stop: 9, target: 12 })!;
+  tr.xh = "night";
+  assertEquals(dayTradeSignals(tr, row({ p: 9.8, bid: 9.79 }), 1300, 900, { phase: "night" }), [], "no closeout overnight");
+  const s = dayTradeSignals(tr, row({ p: 8.9, bid: 8.88 }), 1301, 900, { phase: "night" });
+  assertEquals(s.map((w) => w.kind), ["stop"]);
+  assertEquals(s[0].title, "SELL XYZ now: limit at $8.85");
+  assert(s[0].body.includes("Overnight (24 Hour Market): only limit orders for whole shares run now, so sell with a limit at $8.85, just under the $8.88 bid.") && !s[0].body.includes("Extended hours"), s[0].body);
+  const still = dayTradeSignals(tr, row({ p: 7.8, bid: 7.78 }), 1302, 900, { phase: "night" });
+  assertEquals([still[0].kind, still[0].title], ["still_in", "SELL XYZ now: limit at $7.75"]);
+  const w = newTrade(p, row({ atr: 0.05 }), { stop: 9.8, target: 10.4 })!;
+  const tg = dayTradeSignals(w, row({ p: 10.45, bid: 10.44 }), 1300, 900, { phase: "night" });
+  assertEquals(tg.map((z) => z.kind), ["target"]);
+  assert(tg[0].body.endsWith("Overnight: sell with a limit at $10.41 (whole shares), not a market order."), tg[0].body);
+  // pre/post wording is untouched
+  const pre = newTrade(p, row({ atr: 0.05 }), { stop: 9, target: 12 })!;
+  assert(dayTradeSignals(pre, row({ p: 8.9, bid: 8.88 }), 400, 900, { phase: "pre" })[0].body.includes("Extended hours: market and stop orders don't run now"));
+  // a trade carried from the night into the day session: the 8:30 "place your stop order now" ping, once
+  const c = newTrade(p, row({ atr: 0.05 }), { stop: 9, target: 12 })!;
+  c.xh = "night";
+  const o = dayTradeSignals(c, row({ p: 10.1 }), 511, 900, { phase: "open", postEnd: 1140 });
+  assertEquals(o.map((z) => z.kind), ["real_stop"]);
+  assertEquals(dayTradeSignals(c, row({ p: 10.1 }), 512, 900, { phase: "open", postEnd: 1140 }), []);
+});
+
+Deno.test("v17 swing holdings overnight: only news since the close (the loss line crossed tonight, a drop under the regular close)", () => {
+  const p: Pos = { t: "SOUN", qty: 5, today: 0, avg: 3.2 };
+  assertEquals(nightHoldSignals(p, row({ t: "SOUN", p: 2.96, bid: 2.95 }), 3.0, 8), [], "1.3% under the close, above the $2.94 loss line");
+  const x = nightHoldSignals(p, row({ t: "SOUN", p: 2.8, bid: 2.79 }), 2.95, 8);
+  assertEquals(x.map((w) => w.kind), ["loss_line", "night_drop"]);
+  assert(x[0].title.startsWith("Loss line hit overnight: SOUN down 12.5%") && x[0].body.includes("use a limit at $2.76, just under the $2.79 bid"), x[0].title + " | " + x[0].body);
+  assert(x[1].title === "SOUN down 5.1% overnight", x[1].title);
+  assertEquals(nightHoldSignals(p, row({ t: "SOUN", p: 2.94, bid: 2.93 }), 3.0, 8).map((w) => w.kind), ["loss_line"], "the line crossed on a 2% drop: no drop ping");
+  assertEquals(nightHoldSignals(p, row({ t: "SOUN", p: 2.8 }), 2.85, 8, 0.04).map((w) => w.kind), [], "already under the line at the close: not news");
+  assertEquals(nightHoldSignals({ t: "ANT", qty: 1, today: 0, avg: 80 }, row({ t: "ANT", p: 50 }), 80, 8), []);
+});
+
+Deno.test("v17 overnight pings: labelled Overnight, a whole-share half-risk plan, 'untested so far' until 10 are graded", () => {
+  const acct = { value: 316, bp: 300 };
+  const x = { ...row({ t: "NAVN", p: 32.6, low15: 31.0, high15: 32.9, float: 1.2e8 }), onChg: 0.134, onDollars: 4.9e6, regClose: 28.74, onVol: 150000, newsChecked: true, catalyst: null } as any;
+  const pl = xhPlan({ ...x, p: 32.59 }, "night", acct, null, DEFAULT_RISK, 0.5)!;
+  assertEquals([pl.phase, pl.entry, pl.stop, pl.shares], ["night", 32.59, 30.96, 4]); // floor(316 x 5% x 0.5 / 1.63) = 4
+  const txt = xhPlanText(pl, 900, 0.5);
+  assert(txt.startsWith("Plan (limit orders only, whole shares): buy with a limit at $32.59, no higher. Stop $30.96: Robinhood won't run a stop order overnight or before 8:30 AM, so my SELL ping is your stop. 4 shares ($130) at half your normal risk"), txt);
+  assert(xhPlanText({ ...pl, phase: "pre" }, 900, 0.5).startsWith("Plan (limit orders only): buy with a limit at $32.59, no higher. Stop $30.96: Robinhood won't run a stop order before 8:30 AM"), "pre-market text unchanged");
+  const w = nightMoverPing(x, 32.59, 0.134, pl, txt, { graded: 3, need: 10, phase: "overnight" });
+  assertEquals([w.kind, w.priority, w.entry, w.stop, w.t], ["night_mover", 4, 32.59, 30.96, "NAVN"]);
+  assertEquals(w.title, "Overnight mover: NAVN +13% at $32.59");
+  assert(w.body.startsWith("NAVN $32.59, up 13% from its $28.74 regular close, $4.9M traded since 7:00 PM, 120M-share float, in the 24 Hour Market overnight session. No fresh news found"), w.body);
+  assert(w.body.includes("Untested so far: the Lab has graded 3 of the 10 overnight pings") && w.body.endsWith("Overnight trading is thin: spreads run wide and moves fade fast."), w.body);
+  assert(!nightMoverPing(x, 32.59, 0.134, pl, txt, { graded: 10, need: 10, phase: "early24" }).body.includes("Untested"), "graded 10: no longer untested");
+  assert(nightMoverPing(x, 32.59, 0.134, pl, txt, { graded: 10, need: 10, phase: "early24" }).body.includes("24 Hour Market pre-market (only 24 Hour Market stocks trade until 6:00 AM)"));
+  // burst
+  const nbc = nightBurstCfg(NIGHT_DEFAULTS, BURST_DEFAULTS), now = Date.parse("2026-12-09T04:00:00Z");
+  const b = brow({ t: "SOUN", p: 3.24, c1: 3.24, c6: 2.95, hi6: 3.26, lo6: 2.94, v5: 60000, v35: 90000, dollars5: 190000, float: null, lastAt: now - 30000 });
+  const chk = nightBurstCheck(b, nbc, now), bp = burstPlan(b, "night", acct, null, DEFAULT_RISK, nbc, 0.5)!;
+  assertEquals([bp.ext, bp.limit, bp.stop, bp.sess], [true, 3.3, 2.94, "night"], "limit +2% over the signal candle (extended-hours rule)");
+  const bw = nightBurstPing(b, chk, bp, nbc, 0.5, { graded: 0, need: 10, phase: "overnight" });
+  assertEquals([bw.kind, bw.priority, bw.title], ["night_burst", 4, "Overnight burst: SOUN +10% in 5 min at $3.24"]);
+  assert(bw.body.startsWith("Buy limit $3.30, no higher (limit orders for whole shares only): don't chase above it, cancel if not filled in 5 minutes. Stop $2.94 (-11%): Robinhood won't run a stop order overnight, so my SELL ping is your stop"), bw.body);
+  assert(bw.body.includes("Untested so far") && bw.body.includes("12x its normal volume: $190K traded in the last 5 minutes in the 24 Hour Market overnight session."), bw.body);
+  assert(nightTail({ graded: 9, need: 10, phase: "overnight" }).includes("Untested so far"));
+  const st = nightStopPing(2, 2);
+  assertEquals([st.kind, st.title], ["daily_stop", "Overnight limit hit: no more overnight buys"]);
+});
+
+Deno.test("v17 grading overnight plans: an explicit end time across midnight; the horizon is the next 8:15 AM CT", () => {
+  const t0 = Date.parse("2026-12-09T05:50:00Z"); // 11:50 PM CT
+  const bars: Bar[] = [];
+  for (let i = 0; i < 40; i++) { const c = 10 + 0.02 * i; bars.push({ at: t0 + i * 60000, o: Math.max(10, c - 0.02), h: c + 0.03, l: c - 0.03, c, v: 1000, s: "all" }); }
+  const endAt = t0 + 30 * 60000; // 12:20 AM
+  const g = gradeBurst(bars, { entry: 10.0, stop: 9.5, at: t0, sess: "night", endAt }, 900, nightBurstCfg(NIGHT_DEFAULTS, BURST_DEFAULTS));
+  assertEquals([g.outcome, g.why, g.exitAt], ["win", "close", "12:20 AM"]);
+  assertEquals(nightEndAt(Date.parse("2026-12-09T03:00:00Z")), Date.parse("2026-12-09T14:15:00Z"), "9:00 PM -> 8:15 AM");
+  assertEquals(nightEndAt(Date.parse("2026-12-09T10:00:00Z")), Date.parse("2026-12-09T14:15:00Z"), "4:00 AM -> 8:15 AM");
+});

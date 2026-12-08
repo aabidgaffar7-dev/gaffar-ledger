@@ -6,17 +6,21 @@
 //         GET /dry?k=&xh=1[&at=ISO time] (v14: the pre-market open ping, pre-market alerts and after-hours alerts as they would read at that time)
 //         GET /dry?k=&burst=1[&at=ISO time] (v15: the burst scan with every row's verdict and the pings it would send; nothing sent or saved)
 //         GET /grade?k=&d=YYYY-MM-DD&bursts=1[&write=1] (v15: every logged burst of a day, pinged or not, graded from its plan; write=1 saves outcome and r)
+//         GET /dry?k=&night=1[&at=ISO time] (v17: the night run as it would read now, or as at the coming 7:00 PM session in daytime; nothing sent or saved)
+// v17 24/5 (Dec 8): Robinhood's 24 Hour Market overnight session (7:00 PM-3:00 AM CT, Sunday-Thursday nights, never into a holiday) and its
+// 3:00-6:00 AM pre-market run every minute for 24 Hour Market stocks only (get_equity_tradability): his holdings there are managed like after-hours
+// (limit-order SELL pings, whole shares), and overnight movers and bursts get a whole-share limit plan at half risk, at most overnightMax a night.
 // v15 burst detector (Nov 29): a ping the moment a runner-universe stock explodes (up 15%+ over 5 one-minute candles on 10x its normal
 // volume with $750K+ traded) in pre-market, regular hours or after-hours, led by a limit anchored to the signal candle; ledger.bursts logs every burst.
 // v14 hours (CT): silent early watch 3:00-6:00 AM, pre-market pings 6:00-8:30, regular session 8:30-3:00, after-hours to 7:00 PM
 // (12:00-4:00 PM on early-close days). Extended-hours plans are limit orders at half his normal risk; the SELL ping is the stop.
 // v14.1 (Nov 29 review hotfix): one-shot seen keys are written only after the pings go out; the open ping marks every ticker it lists;
 // pre/post every-minute runs only for day trades; stale pre-market plans ignored in regular hours; account number from ledger.kv 'rh_account'.
-// Read-only on Robinhood: it calls get_equity_positions, get_portfolio, preview_scan, get_equity_quotes and, for /replay only,
-// get_equity_historicals and get_equity_fundamentals, nothing else. It never places orders.
+// Read-only on Robinhood: it calls get_equity_positions, get_portfolio, preview_scan, get_equity_quotes, get_equity_tradability (v17) and,
+// for /replay and /grade only, get_equity_historicals and get_equity_fundamentals, nothing else. It never places orders.
 // News comes from public RSS headline feeds (Yahoo Finance, Google News); nothing is posted anywhere but his ntfy topic.
 import postgres from "npm:postgres@3.4.4";
-import { HALAL_KINDS, halalBadge, halalBudget, halalFresh, halalFromRow, halalRule, halalVeto, parseHalalTerminal, type HalalRow, type HalalStatus, type HalalVerdict, BURST_DEFAULTS, burstArmed, burstCfgOf, burstCheck, burstDedupe, burstDue, burstEvery, burstExit, burstGate, burstLogDue, burstNote, burstOn, burstPing, burstPlan, burstQuotes, burstScan, burstSessOf, burstSplit, gradeBurst, scanTotal, toBurstRows, uniqRows, type BurstCfg, type BurstCheck, type BurstPlan, type BurstRow, type BurstSess, acctFresh, armOf, clock, dayTradeHeld, hasDayPlan, heldKey, pmKey, pmOpenMarks, redact, xhArmable, type Mark, ahAlertPick, ahAlertPing, ahScan, isPaper, phaseOf, pmHours, pmOpenPing, scanDue, sizeFor, tiedOf, xhArmed, xhPlan, xhPlanText, type Tied, DEFAULT_RISK, EARLY, ETFS, EXIT_DEFAULTS, MOVERS, NO_CALLS, RUNNER_DEFAULTS, RUNNER_EXIT, ctNow, gradePing, noCall, openTradePings, planFor, type Bar, type PingGrade, parseVariants, replayAgg, replayTrades, type ExitOpts, type RunnerExit, type SimResult, armedSignals, barsFrom, classifyNews, dayTradeSignals, etfSetup, gradeOf, holdSignals, isSwing, money, newTrade, parseRss, pmAlertPick, pmAlertPing, premarketPick, premarketPing, premarketScan, quoteRows, rankScore, replaySim, replaySummary, resize, runnerCheck, runnerQualifies, runnersScan, session, setup, setupPing, sizing, toRows, trackingPing, watchScan, type Armed, type DeskExit, type News, type Ping, type Pos, type Risk, type Row, type RunnerOpts, type Setup, type Trade, type Watch } from "./logic.ts";
+import { NIGHT_DEFAULTS, addDays, nightOf, rnd, type XhPlan, eligible24, nightBurstCfg, nightBurstCheck, nightBurstPing, nightBurstScan, nightCarry, nightCfgOf, nightCheck, nightDedupe, nightEndAt, nightGate, nightHoldSignals, nightHours, nightLive, nightMoverPing, nightNote, nightQuotes, nightScan, nightStopPing, newNight, parseTradability, toNightBurstRows, toNightRows, wholeNote, type LiveQ, type Night, type NightCfg, type NightKind, type NightPhase, type NightRow, HALAL_KINDS, halalBadge, halalBudget, halalFresh, halalFromRow, halalRule, halalVeto, parseHalalTerminal, type HalalRow, type HalalStatus, type HalalVerdict, BURST_DEFAULTS, burstArmed, burstCfgOf, burstCheck, burstDedupe, burstDue, burstEvery, burstExit, burstGate, burstLogDue, burstNote, burstOn, burstPing, burstPlan, burstQuotes, burstScan, burstSessOf, burstSplit, gradeBurst, scanTotal, toBurstRows, uniqRows, type BurstCfg, type BurstCheck, type BurstPlan, type BurstRow, type BurstSess, acctFresh, armOf, clock, dayTradeHeld, hasDayPlan, heldKey, pmKey, pmOpenMarks, redact, xhArmable, type Mark, ahAlertPick, ahAlertPing, ahScan, isPaper, phaseOf, pmHours, pmOpenPing, scanDue, sizeFor, tiedOf, xhArmed, xhPlan, xhPlanText, type Tied, DEFAULT_RISK, EARLY, ETFS, EXIT_DEFAULTS, MOVERS, NO_CALLS, RUNNER_DEFAULTS, RUNNER_EXIT, ctNow, gradePing, noCall, openTradePings, planFor, type Bar, type PingGrade, parseVariants, replayAgg, replayTrades, type ExitOpts, type RunnerExit, type SimResult, armedSignals, barsFrom, classifyNews, dayTradeSignals, etfSetup, gradeOf, holdSignals, isSwing, money, newTrade, parseRss, pmAlertPick, pmAlertPing, premarketPick, premarketPing, premarketScan, quoteRows, rankScore, replaySim, replaySummary, resize, runnerCheck, runnerQualifies, runnersScan, session, setup, setupPing, sizing, toRows, trackingPing, watchScan, type Armed, type DeskExit, type News, type Ping, type Pos, type Risk, type Row, type RunnerOpts, type Setup, type Trade, type Watch } from "./logic.ts";
 
 const sql = postgres(Deno.env.get("SUPABASE_DB_URL")!, { prepare: false, max: 1, idle_timeout: 5, connect_timeout: 10 });
 const FN = (Deno.env.get("SUPABASE_URL") ?? "").replace(/\/$/, "") + "/functions/v1/ledger";
@@ -29,13 +33,14 @@ const RH_TOKEN = "https://api.robinhood.com/oauth2/token/";
 const REDIRECT = "http://localhost:8765/callback";
 let ACCOUNT = ""; // v14.1: read at runtime from ledger.kv rh_account (see loadAccount)
 const LEDGER = "https://claude.ai/artifact/7dmAa6HTmQT7fnecEGZgZu";
-const ALLOWED_TOOLS = new Set(["get_equity_positions", "get_portfolio", "preview_scan", "get_equity_quotes", "get_equity_historicals", "get_equity_fundamentals"]);
+// v17: get_equity_tradability (read-only: 24 Hour Market eligibility). Never a tool that places, changes or cancels orders or edits alerts, watchlists or scans.
+const ALLOWED_TOOLS = new Set(["get_equity_positions", "get_portfolio", "preview_scan", "get_equity_quotes", "get_equity_historicals", "get_equity_fundamentals", "get_equity_tradability"]);
 
 // buys = setup pings sent today (capped by maxSetupPings); entries = day trades he actually opened (capped by maxBuysPerDay).
 type Day = { date: string; armed: Armed[]; trades: Record<string, Trade>; losses: number; stopped: boolean; buys: number; lastBuyAt: number; prevLow: Record<string, number>; planLoaded?: boolean; entries?: number; lastRunnerScan?: number; pmAlerts?: number; ahAlerts?: number; closed?: Record<string, number>;
   bursts?: Record<string, { at: number; p: number }>; burstN?: number; burstLog?: Record<string, { at: number; p: number }>; lastBurstScan?: number }; // v15 burst state
 type Session = ReturnType<typeof session>;
-type Cfg = Risk & BurstCfg & { lossPct: number; maxBuysPerDay: number; maxLossesPerDay: number; enabled: boolean; runners: boolean; etfs: boolean; news: boolean; fast: boolean; premarket: boolean;
+type Cfg = Risk & BurstCfg & NightCfg & { lossPct: number; maxBuysPerDay: number; maxLossesPerDay: number; enabled: boolean; runners: boolean; etfs: boolean; news: boolean; fast: boolean; premarket: boolean;
   runnerMinPrice: number; runnerMaxPrice: number; runnerMinChg: number; runnerRvol: number; runnerRotation: number; runnerSurge: number; runnerMinDollarVol: number; runnerMaxSpread: number; runnerMaxSpreadLow: number;
   pmMinDollarVol: number; pmAlerts: boolean; pmAlertChg: number; pmAlertDollarVol: number; pmAlertMax: number; hotScan: boolean; hotTo: number; maxSetupPings: number; setupGapSec: number; logCandidates: boolean;
   runnerPbStop: number; runnerBoStop: number; runnerBoMaxChg: number; runnerBeR: number; runnerPartR: number; runnerKeepR: number; runnerTrailFromR: number; runnerTrailAtr: number;
@@ -45,7 +50,8 @@ type Cfg = Risk & BurstCfg & { lossPct: number; maxBuysPerDay: number; maxLosses
 // and the daily cap counts his actual entries, not pings. Every threshold is tunable through ledger.kv 'config'.
 // v15: the burst detector's keys (BURST_DEFAULTS in logic.ts: burst on/off, burstPct, burstVolX, burstMinDollarVol, burstMax, burstGapMin, ...) are
 // tunable here too. The sizing keys above stay his rules.
-const CFG_DEFAULTS: Cfg = { ...DEFAULT_RISK, ...BURST_DEFAULTS, lossPct: 8, maxBuysPerDay: 8, maxLossesPerDay: 2, enabled: true, runners: true, etfs: true, news: true, fast: true, premarket: true,
+// v17: the overnight keys (NIGHT_DEFAULTS in logic.ts: overnight on/off, overnightMax, overnightMinChg, overnightBurstPct, ...) are tunable here too.
+const CFG_DEFAULTS: Cfg = { ...DEFAULT_RISK, ...BURST_DEFAULTS, ...NIGHT_DEFAULTS, lossPct: 8, maxBuysPerDay: 8, maxLossesPerDay: 2, enabled: true, runners: true, etfs: true, news: true, fast: true, premarket: true,
   runnerMinPrice: RUNNER_DEFAULTS.minPrice, runnerMaxPrice: RUNNER_DEFAULTS.maxPrice, runnerMinChg: RUNNER_DEFAULTS.minChg, runnerRvol: RUNNER_DEFAULTS.rvol, runnerRotation: RUNNER_DEFAULTS.rotation,
   runnerSurge: RUNNER_DEFAULTS.surge, runnerMinDollarVol: RUNNER_DEFAULTS.minDollarVol, runnerMaxSpread: RUNNER_DEFAULTS.maxSpread, runnerMaxSpreadLow: RUNNER_DEFAULTS.maxSpreadLow,
   pmMinDollarVol: 500000, pmAlerts: true, pmAlertChg: 0.3, pmAlertDollarVol: 2_000_000, pmAlertMax: 8, hotScan: true, hotTo: 630, maxSetupPings: 24, setupGapSec: 120, logCandidates: true,
@@ -637,6 +643,285 @@ async function logBursts(today: string, bs: BurstSess, day: Day, now: number, ou
   } catch (e) { console.log("burst log failed: " + String(e).slice(0, 160)); }
 }
 
+// ---------- v17 the night: the 24 Hour Market overnight session (7:00 PM-3:00 AM CT) and its 3:00-6:00 AM pre-market ----------
+// Every minute: his 24 Hour Market holdings managed like after-hours, and the overnight movers and bursts on that list pinged with a
+// whole-share limit plan at half risk (logic.ts v17). Robinhood calls a run: positions every 2 minutes, the account every 10, one burst scan,
+// one mover scan every overnightEvery minutes, tradability only for tickers not cached, one quotes call for his holdings and the finalists
+// (and the account right before a ping); the scans and tradability stop at overnightCalls (8), the holdings' quotes never do.
+type Budget = { n: number; max: number };
+type NightEv = { kind: NightKind; x: any; chk: BurstCheck | null; reason: string; pinged: boolean; plan: any; p: number | null; chg: number | null; spread: number | null };
+type NightCtx = { m: Mcp; cfg: Cfg; nb: NightCfg; s: Session; now: number; phase: NightPhase; T: string; budget: Budget; notes: string[]; dry: boolean; acct: any };
+type NightScan = { checkedB: { x: BurstRow & Newsy; chk: BurstCheck }[]; checkedM: { x: NightRow & Newsy; why: string }[]; moverScan: boolean };
+const SELL_ALL = new Set(["stop", "be_exit", "still_in", "loss_line", "night_drop"]);
+// 24 Hour Market eligibility (get_equity_tradability all_day_tradability), cached in ledger.tradability for overnightTradTtlH hours; tickers
+// not cached are fetched 20 a call within the run's budget (a ticker left unchecked is treated as not eligible this run).
+async function trad24(m: Mcp, ts: string[], nb: NightCfg, budget: Budget, notes: string[]): Promise<Map<string, boolean>> {
+  const uniq = [...new Set(ts.filter((t) => /^[A-Z.]{1,8}$/.test(t)))], out = new Map<string, boolean>();
+  if (!uniq.length) return out;
+  const fresh = Date.now() - nb.overnightTradTtlH * 3600000;
+  for (const r of await sql`select t, eligible, checked_at from ledger.tradability where t = any(${uniq})`) if (new Date(r.checked_at).getTime() >= fresh) out.set(String(r.t), !!r.eligible);
+  const need = uniq.filter((t) => !out.has(t)).slice(0, 40);
+  for (let i = 0; i < need.length; i += 20) {
+    if (budget.n >= budget.max) { notes.push(`tradability: ${need.length - i} unchecked (call budget)`); break; }
+    budget.n++;
+    try {
+      const list = parseTradability(await m.call("get_equity_tradability", { account_number: acctNo(), symbols: need.slice(i, i + 20) }));
+      for (const z of list) out.set(z.t, eligible24(z));
+      if (list.length) await sql`insert into ledger.tradability (t, eligible, all_day, tradeable, state, halts, checked_at)
+        select r.t, r.eligible, r.all_day, r.tradeable, r.state, r.halts, now()
+        from jsonb_to_recordset(${sql.json(list.map((z) => ({ t: z.t, eligible: eligible24(z), all_day: z.allDay, tradeable: z.tradeable, state: z.state, halts: z.halts })) as any)}::jsonb)
+          as r(t text, eligible boolean, all_day boolean, tradeable boolean, state text, halts jsonb)
+        on conflict (t) do update set eligible = excluded.eligible, all_day = excluded.all_day, tradeable = excluded.tradeable, state = excluded.state, halts = excluded.halts, checked_at = now()`;
+    } catch (e) { if (isRateLimit(e)) throw e; notes.push("tradability: " + String(e).slice(0, 120)); }
+  }
+  return out;
+}
+// The night's two scans: bursts every run, movers every overnightEvery minutes (each within the call budget).
+async function nightScanStep(c: NightCtx, lastMovers: number): Promise<NightScan> {
+  const { m, cfg, nb, s, now, budget, notes } = c, nbc = nightBurstCfg(nb, burstCfgOf(cfg));
+  const out: NightScan = { checkedB: [], checkedM: [], moverScan: false };
+  if (budget.n < budget.max) {
+    try {
+      budget.n++;
+      const res = await m.call("preview_scan", nightBurstScan(nbc)), rows = toNightBurstRows(res).filter((x) => !noCall(x.t, x.name)) as (BurstRow & Newsy)[];
+      if (rows.length >= 200 || (scanTotal(res) ?? 0) > 200) notes.push("night burst scan cut at 200 rows");
+      out.checkedB = rows.map((x) => ({ x, chk: nightBurstCheck(x, nbc, now) }));
+    } catch (e) { if (isRateLimit(e)) throw e; notes.push("night bursts: " + String(e).slice(0, 120)); }
+  }
+  if (budget.n < budget.max && now - lastMovers >= nb.overnightEvery * 60000 - 3000) {
+    try {
+      budget.n++; out.moverScan = true;
+      const rows = toNightRows(await m.call("preview_scan", nightScan(nb, nightHours(s.c.mins)))).filter((x) => !noCall(x.t, x.name)) as (NightRow & Newsy)[];
+      out.checkedM = rows.map((x) => ({ x, why: nightCheck(x, nb, now) }));
+    } catch (e) { if (isRateLimit(e)) throw e; notes.push("night movers: " + String(e).slice(0, 120)); }
+  }
+  return out;
+}
+// Graded overnight pings so far (the "untested so far" line stays until overnightTestedN).
+async function nightGraded(): Promise<number> {
+  try { const r = await sql`select count(*)::int as n from ledger.bursts where session in ('overnight', 'early24') and pinged and outcome in ('win', 'loss', 'scratch')`; return Number(r[0]?.n ?? 0); }
+  catch (_) { return 0; }
+}
+// His 24 Hour Market holdings overnight: a managed trade (seeded from the day session, or opened tonight) gets the after-hours stop, target and
+// trailing-sell pings with limit-order wording; a holding carried in gets sell warnings on news since the close, once a night each.
+async function nightManage(c: NightCtx, nt: Night, held24: Pos[], heldSet: Set<string>, qrows: Record<string, Row>, pings: Ping[], marks: Mark[]) {
+  const { cfg, nb, s, now, T } = c, xo = { phase: "night" as const };
+  for (const p of held24) {
+    const q = qrows[p.t];
+    if (!q || !q.p) continue;
+    const x: Row = { ...q, atr: nt.atr?.[p.t] ?? q.atr ?? null };
+    let tr = nt.trades[p.t], isNew = false;
+    if (!tr && !(p.t in nt.base)) {
+      // opened tonight: the ping's plan when it matches the fill, otherwise the extended-hours plan's floor levels (5% stop, +15% = 3R)
+      const pf = planFor(nt.armed, p.t, nt.closed?.[p.t], { open: false, fill: p.avg, now });
+      const plan = pf.plan ?? (p.avg ? { stop: rnd(p.avg * 0.95), target: rnd(p.avg * 1.15), mode: "xh" as const } : null);
+      const t0 = newTrade(p, x, plan, pf.mode === "burst" ? burstExit(burstCfgOf(cfg)) : exitOf(cfg), { mode: pf.mode ?? "xh", re: pf.re });
+      if (t0) { tr = nt.trades[p.t] = { ...t0, xh: "night" }; nt.entries = (nt.entries ?? 0) + 1; isNew = true; }
+    }
+    if (tr) {
+      for (const w of isNew ? openTradePings(tr, x, s.c.mins, s.close, xo) : dayTradeSignals(tr, x, s.c.mins, s.close, xo)) {
+        if (w.kind === "stop") nt.losses = (nt.losses ?? 0) + 1;
+        if (w.kind === "tracking") w.body += " Overnight: stop orders don't run, so my SELL ping is your stop (limit orders for whole shares only).";
+        if (SELL_ALL.has(w.kind)) w.body += wholeNote(p.qty);
+        pings.push(w);
+      }
+      continue;
+    }
+    for (const w of nightHoldSignals(p, x, x.rc ?? null, cfg.lossPct, nb.overnightDropPct)) {
+      const k = `${T}:${w.t}:night_${w.kind}`;
+      if (await seenGet(k)) continue;
+      marks.push([k, { price: w.price }]);
+      w.body += wholeNote(p.qty);
+      pings.push(w);
+    }
+  }
+  for (const t of Object.keys(nt.trades)) if (!heldSet.has(t)) { (nt.closed ??= {})[t] = now; delete nt.trades[t]; }
+  if (!nt.stopped && (nt.losses ?? 0) >= cfg.maxLossesPerDay) { nt.stopped = true; pings.push(nightStopPing(nt.losses, cfg.maxLossesPerDay)); }
+}
+// One night run (dry: nothing saved, logged or pinged; the caller sends and saves).
+async function nightCore(c: NightCtx, held: Pos[]): Promise<{ nt: Night; pings: Ping[]; marks: Mark[]; evs: NightEv[]; held24: Pos[]; sc: NightScan; acct: any }> {
+  const { m, cfg, nb, s, now, phase, T, budget, notes, dry } = c;
+  const heldSet = new Set(held.map((p) => p.t));
+  const stored: Night | null = await kvGet("night");
+  let nt: Night | null = stored && stored.date === T ? (dry ? JSON.parse(JSON.stringify(stored)) : stored) : null;
+  // 1) the scans, and the moves that pass the rule (bursts by volume, movers by the move; 12 of each at most)
+  const sc = await nightScanStep(c, nt?.lastMovers ?? 0);
+  const passB = sc.checkedB.filter((z) => z.chk.ok).sort((a, b) => (b.chk.volX ?? 0) - (a.chk.volX ?? 0) || (b.chk.dollars ?? 0) - (a.chk.dollars ?? 0)).slice(0, 12);
+  const passM = sc.checkedM.filter((z) => !z.why).sort((a, b) => (b.x.p as number) / (b.x.regClose as number) - (a.x.p as number) / (a.x.regClose as number)).slice(0, 12);
+  // 2) 24 Hour Market eligibility for his holdings and those tickers
+  const elig = await trad24(m, [...held.map((p) => p.t), ...passB.map((z) => z.x.t), ...passM.map((z) => z.x.t)], nb, budget, notes);
+  const held24 = held.filter((p) => elig.get(p.t) === true && p.qty >= 1);
+  if (!nt) nt = newNight(T, held, await kvGet("day"), (t) => held24.some((p) => p.t === t), now);
+  if (!dry && sc.moverScan) nt.lastMovers = now;
+  if (!dry && held24.length && now - (nt.atrAt ?? 0) >= 600000 && budget.n < budget.max) { // ATR (14, 5m) for the trails, every 10 minutes
+    try { budget.n++; for (const x of toRows(await m.call("preview_scan", watchScan(held24.map((p) => p.t))))) if (x.atr) (nt.atr ??= {})[x.t] = x.atr; nt.atrAt = now; }
+    catch (e) { if (isRateLimit(e)) throw e; notes.push("night atr: " + String(e).slice(0, 100)); }
+  }
+  // 3) gates, dedupe and the per-night cap: at most 2 finalists a run
+  const blocked = passB.length || passM.length ? new Set((await sql`select split_part(key, ':', 2) as t from ledger.seen where key like ${T + ":%:blocked"} or key like ${s.c.date + ":%:blocked"}`).map((r: any) => String(r.t))) : new Set<string>();
+  const evs: NightEv[] = [], night = nt;
+  const add = (kind: NightKind, x: any, chk: BurstCheck | null, p: number) => {
+    const e = elig.get(x.t);
+    const reason = e === undefined ? "unchecked" : !e ? "not24h" : blocked.has(x.t) ? "blocked" : nightGate(phase, kind, night, nb, cfg.maxBuysPerDay) ?? nightDedupe(night, x.t, now, p, nb, heldSet) ?? "";
+    evs.push({ kind, x, chk, reason, pinged: false, plan: null, p: null, chg: null, spread: null });
+  };
+  for (const z of passB) add("burst", z.x, z.chk, z.x.c1 as number);
+  for (const z of passM) if (!evs.some((e) => e.x.t === z.x.t)) add("mover", z.x, null, z.x.p as number);
+  const room = Math.max(0, nb.overnightMax - (nt.n ?? 0));
+  let fin = 0;
+  for (const e of evs) if (!e.reason) { if (fin >= Math.min(2, room)) e.reason = fin >= room ? "cap" : "per_run"; else fin++; }
+  const finals = evs.filter((e) => !e.reason);
+  // 4) one live quotes call: his 24 Hour Market holdings and the finalists
+  const qsyms = [...new Set([...held24.map((p) => p.t), ...finals.map((e) => e.x.t)])].slice(0, 20);
+  let qraw: any = null;
+  if (qsyms.length) { try { budget.n++; qraw = await m.call("get_equity_quotes", { symbols: qsyms }); } catch (e) { if (isRateLimit(e)) throw e; notes.push("night quotes: " + String(e).slice(0, 120)); } }
+  const live: Record<string, LiveQ> = qraw ? nightQuotes(qraw) : {}, qrows: Record<string, Row> = qraw ? Object.fromEntries(quoteRows(qraw).map((x) => [x.t, x])) : {};
+  // 5) his holdings
+  const pings: Ping[] = [], marks: Mark[] = [];
+  await nightManage(c, nt, held24, heldSet, qrows, pings, marks);
+  // 6) the finalists: the live spread and price, the news, the plan and the ping
+  for (const e of finals) {
+    const q = live[e.x.t], v = nightLive(q, nb, now, e.kind === "mover" ? e.x.regClose : null, e.kind === "mover" ? nb.overnightMinChg : null);
+    e.p = v.p; e.chg = v.chg; e.spread = q?.spread ?? null; e.reason = v.why;
+  }
+  const ok = finals.filter((e) => !e.reason);
+  if (ok.length && cfg.news) await enrich(ok.map((e) => e.x), notes);
+  for (const e of ok) if (e.x.deal || e.x.dilution) e.reason = "news_block";
+  let acct = c.acct;
+  if (!dry && finals.some((e) => !e.reason)) { budget.n++; acct = await freshAcct(m, acct, heldSet, now, notes); }
+  // the cash can only be freed overnight by selling a 24 Hour Market holding
+  const tied = tiedOf(held24, Object.fromEntries(held24.map((p) => [p.t, qrows[p.t]?.p ?? null]))), rk = riskOf(cfg), nbc = nightBurstCfg(nb, burstCfgOf(cfg));
+  for (const e of evs) { // plans for every qualifying move he could trade (the Lab grades the log-only ones too)
+    if (e.reason === "unchecked" || e.reason === "not24h") continue;
+    if (e.kind === "mover") { const pl = xhPlan({ ...e.x, p: e.p ?? e.x.p }, "night", acct || {}, tied, rk, cfg.xhRiskMult); e.plan = pl ? { ...pl, limit: pl.entry } : null; }
+    else e.plan = burstPlan(e.x, "night", acct || {}, tied, rk, nbc, cfg.xhRiskMult);
+  }
+  let graded: number | null = null;
+  for (const e of finals) {
+    if (e.reason) continue;
+    if (!e.plan) { e.reason = "no_plan"; continue; }
+    graded ??= await nightGraded();
+    const txt = { graded, need: nb.overnightTestedN, phase };
+    if (e.kind === "mover") {
+      const pl = e.plan as XhPlan;
+      pings.push(nightMoverPing(e.x, e.p as number, e.chg as number, pl, xhPlanText(pl, s.close, cfg.xhRiskMult), txt));
+      if (!dry && xhArmable(pl)) nt.armed.push(xhArmed(pl, now));
+    } else {
+      pings.push(nightBurstPing(e.x, e.chk as BurstCheck, e.plan as BurstPlan, nbc, cfg.xhRiskMult, txt));
+      if (!dry) nt.armed.push(burstArmed(e.plan as BurstPlan, now));
+    }
+    e.pinged = true;
+    if (!dry) nightNote(nt, e.x.t, now, e.kind === "burst" ? e.x.c1 as number : e.p as number);
+  }
+  nt.armed = nt.armed.slice(-30);
+  return { nt, pings, marks, evs, held24, sc, acct };
+}
+// ledger.candidates (the night's trading date; reasons night_burst*, night_mover*, night_pinged; info.session) and ledger.bursts (session
+// 'overnight' or 'early24'; one row per qualifying move with its plan, pinged or not, again only after overnightGapMin and 10% higher).
+async function nightLog(c: NightCtx, nt: Night, sc: NightScan, evs: NightEv[]) {
+  const { cfg, nb, phase, T, now } = c, r4 = (v: number | null | undefined) => v === null || v === undefined ? null : Math.round(v * 10000) / 10000, r1 = (v: number | null) => v === null ? null : Math.round(v * 10) / 10;
+  const evOf = new Map(evs.map((e) => [e.kind + ":" + e.x.t, e]));
+  if (cfg.logCandidates && (sc.checkedB.length || sc.checkedM.length)) {
+    const log: Cand[] = [];
+    for (const { x, chk } of sc.checkedB) {
+      const e = evOf.get("burst:" + x.t);
+      log.push({ t: x.t, p: x.p, chg: x.chg, reason: e?.pinged ? "night_pinged" : chk.ok ? "night_burst" + (e?.reason ? "_" + e.reason : "") : "night_burst_" + chk.why,
+        info: { src: "night_burst", session: phase, pct5: r4(chk.pct), volX: r1(chk.volX), dollars5: x.dollars5, c1: x.c1, c6: x.c6, hi6: x.hi6, lo6: x.lo6, lastAt: x.lastAt ?? null, status: x.status ?? null } });
+    }
+    for (const { x, why } of sc.checkedM) {
+      if (log.some((l) => l.t === x.t)) continue; // one row per ticker per upsert
+      const e = evOf.get("mover:" + x.t);
+      log.push({ t: x.t, p: x.p, chg: x.p && x.regClose ? r4(x.p / x.regClose - 1) : null, reason: e?.pinged ? "night_pinged" : !why ? "night_mover" + (e?.reason ? "_" + e.reason : "") : "night_mover_" + why,
+        info: { src: "night_mover", session: phase, regClose: x.regClose, onDollars: x.onDollars, onVol: x.onVol, low15: x.low15 ?? null, high15: x.high15 ?? null, lastAt: x.lastAt ?? null, float: x.float ?? null, status: x.status ?? null } });
+    }
+    await logCands(T, log, null);
+  }
+  const due = (k: string, p: number) => { const b = nt.burstLog?.[k]; return !b || (now - b.at >= nb.overnightGapMin * 60000 && p >= (1 + nb.overnightRealertPct) * b.p); };
+  const sel = evs.filter((e) => e.plan && (e.pinged || due(e.kind + ":" + e.x.t, (e.kind === "burst" ? e.x.c1 : e.p ?? e.x.p) as number)));
+  if (!sel.length) return;
+  for (const e of sel) (nt.burstLog ??= {})[e.kind + ":" + e.x.t] = { at: now, p: (e.kind === "burst" ? e.x.c1 : e.p ?? e.x.p) as number };
+  const list = sel.map((e) => {
+    const b = e.kind === "burst", x = e.x;
+    return { t: x.t, session: phase, price: b ? x.c1 : e.p ?? x.p, chg5: b ? r4(e.chk?.pct) : r4(e.chg ?? (x.p && x.regClose ? x.p / x.regClose - 1 : null)), volx: b ? r1(e.chk?.volX ?? null) : null,
+      dollars: b ? x.dollars5 : x.onDollars, window_high: b ? x.hi6 : x.high15 ?? null, window_low: b ? x.lo6 : x.low15 ?? null, pinged: e.pinged, reason: e.pinged ? null : e.reason || null, plan: e.plan,
+      info: { kind: e.kind, last: x.p, chg: x.chg, regClose: x.regClose ?? null, onDollars: x.onDollars ?? null, spread: r4(e.spread), float: x.float ?? null, status: x.status ?? null, lastAt: x.lastAt ?? null,
+        catalyst: x.catalyst ?? null, dilution: x.dilution ?? null, deal: x.deal ?? null, ct: ctNow(new Date(now)).hm } };
+  });
+  try {
+    await sql`insert into ledger.bursts (date, t, session, price, chg5, volx, dollars, window_high, window_low, pinged, reason, plan, info)
+      select ${T}::date, r.t, r.session, r.price, r.chg5, r.volx, r.dollars, r.window_high, r.window_low, r.pinged, r.reason, r.plan, r.info
+      from jsonb_to_recordset(${sql.json(list as any)}::jsonb) as r(t text, session text, price numeric, chg5 numeric, volx numeric, dollars numeric, window_high numeric, window_low numeric, pinged boolean, reason text, plan jsonb, info jsonb)`;
+  } catch (e) { console.log("night burst log failed: " + String(e).slice(0, 160)); }
+}
+async function runNight(s: Session, cfg: Cfg, now: number, earlyDue: boolean) {
+  if (!(await loadAccount())) { await logRun(false, "rh_account missing from ledger.kv: night scan stopped, nothing read or pinged"); return json({ error: "rh_account missing" }); }
+  try { await checkPushes(); } catch (e) { await logRun(false, "ping check failed: " + String(e).slice(0, 160)); }
+  let m: Mcp;
+  try { m = await mcp(); } catch (e) { await connIssue(e); return json({ error: String(e) }); }
+  HV.clear(); halNotes = [];
+  if (earlyDue) { // 3:00-6:00 AM: the v14 early watch keeps logging every 5 minutes exactly as before (its own run row)
+    await earlyWatch(m, cfg, s);
+    const bo = await kvGet("backoff_until");
+    if (typeof bo === "number" && Date.now() < bo) return json({ skipped: "backing off" });
+  }
+  const nb = nightCfgOf(cfg), T = s.night as string, phase: NightPhase = s.overnight ? "overnight" : "early24", notes: string[] = [];
+  const budget: Budget = { n: 0, max: nb.overnightCalls };
+  try {
+    let pos = await kvGet("positions");
+    if (!pos || now - pos.at > 120000) {
+      budget.n++;
+      const r = await m.call("get_equity_positions", { account_number: acctNo() });
+      const list: Pos[] = (r?.data?.positions || []).filter((p: any) => (p.type || "long") === "long")
+        .map((p: any) => ({ t: String(p.symbol).toUpperCase(), qty: f(p.quantity) || 0, today: f(p.intraday_quantity) || 0, avg: f(p.average_buy_price) }));
+      pos = { at: now, list }; await kvSet("positions", pos);
+    }
+    const held = (pos.list as Pos[]).filter((p) => !NO_CALLS.has(p.t) && p.qty > 0);
+    let acct = await kvGet("account");
+    if (!acct || now - acct.at > 600000) {
+      budget.n++;
+      const d = (await m.call("get_portfolio", { account_number: acctNo() }))?.data || {};
+      acct = { at: now, value: f(d.total_value) ?? acct?.value ?? 190, bp: cashOf(d) ?? acct?.bp ?? 0, held: heldKey(new Set(held.map((p) => p.t))) };
+      await kvSet("account", acct);
+    }
+    const c: NightCtx = { m, cfg, nb, s, now, phase, T, budget, notes, dry: false, acct };
+    const r = await nightCore(c, held);
+    const sent = await sendPings(r.pings, T, cfg);
+    await flushMarks(r.marks);
+    await nightLog(c, r.nt, r.sc, r.evs);
+    await kvSet("night", r.nt);
+    await kvSet("rh_issue", null);
+    notes.push(...halNotes.splice(0));
+    const counts = { phase, night: T, held: held.length, held24: r.held24.length, trades: Object.keys(r.nt.trades).length, burstRows: r.sc.checkedB.length, moverRows: r.sc.moverScan ? r.sc.checkedM.length : null,
+      moves: r.evs.length, pings: r.pings.length, sent, nightPings: r.nt.n, calls: budget.n };
+    await logRun(notes.length === 0, (phase === "overnight" ? "overnight" : "early 24h") + (notes.length ? " · " + notes.join(" · ") : ""), counts);
+    return json({ ok: true, ...counts });
+  } catch (e) {
+    if (isRateLimit(e)) { await kvSet("backoff_until", now + 180000); await logRun(false, "night: rate limited, pausing 3 minutes: " + String(e)); }
+    else if (/unauthorized|login_expired/.test(String(e))) await connIssue(e);
+    else await logRun(false, "night scan error: " + String(e));
+    return json({ error: String(e) });
+  }
+}
+// v17 /dry?night=1[&at=ISO]: the night run on current data as at that time (outside the night: as at the coming 7:00 PM session), with every
+// scan row's verdict, his 24 Hour Market holdings and the pings it would send. Nothing sent, saved or logged (tradability answers are cached).
+async function dryNight(m: Mcp, cfg: Cfg, url: URL, notes: string[]) {
+  const atQ = url.searchParams.get("at"), at = atQ ? new Date(atQ) : new Date();
+  if (isNaN(at.getTime())) return { error: "bad at" };
+  const s0 = session(at), nb = nightCfgOf(cfg), asIf = !s0.night;
+  const s = asIf ? { ...s0, overnight: true, night: nightOf({ date: s0.c.date, mins: 1140 })?.date ?? addDays(s0.c.date, 1) } : s0;
+  const phase: NightPhase = s.overnight ? "overnight" : "early24", acct = (await kvGet("account")) || { value: null, bp: 0 };
+  const held = (((await kvGet("positions"))?.list || []) as Pos[]).filter((p) => p.qty > 0 && !NO_CALLS.has(p.t));
+  const c: NightCtx = { m, cfg, nb, s, now: at.getTime(), phase, T: s.night as string, budget: { n: 0, max: 12 }, notes, dry: true, acct };
+  const r = await nightCore(c, held), r3 = (v: number | null | undefined) => v === null || v === undefined ? null : Math.round(v * 1000) / 1000;
+  return { at: at.toISOString(), ct: `${s0.c.wd} ${s0.c.date} ${s0.c.hm}`, phase, night: s.night, asIfOvernight: asIf, on: nb.overnight, rules: nb, calls: c.budget.n,
+    account: { value: acct.value ?? null, bp: acct.bp ?? null, paper: isPaper(acct) }, held: held.map((p) => p.t), held24: r.held24.map((p) => p.t),
+    nightState: { trades: Object.keys(r.nt.trades), seeded: r.nt.seeded ?? [], pings: r.nt.n, losses: r.nt.losses, entries: r.nt.entries, stopped: r.nt.stopped },
+    bursts: r.sc.checkedB.map(({ x, chk }) => ({ t: x.t, last: x.p, c1: x.c1, c6: x.c6, pct5: r3(chk.pct), volX: chk.volX === null ? null : Math.round(chk.volX * 10) / 10, dollars5: x.dollars5, lastAt: x.lastAt ? new Date(x.lastAt).toISOString() : null, why: chk.why || "qualifies" })),
+    movers: r.sc.checkedM.map(({ x, why }) => ({ t: x.t, last: x.p, regClose: x.regClose, chg: x.p && x.regClose ? r3(x.p / x.regClose - 1) : null, onDollars: x.onDollars, lastAt: x.lastAt ? new Date(x.lastAt).toISOString() : null, why: why || "qualifies" })),
+    moves: r.evs.map((e) => ({ kind: e.kind, t: e.x.t, verdict: e.pinged ? "would ping" : e.reason, p: e.p, chg: r3(e.chg), spread: r3(e.spread), plan: e.plan })),
+    pings: r.pings.map((w) => w.title + " | " + w.body), notes };
+}
+
 // ---------- the minute-by-minute scan ----------
 async function lockWait(tries = 8): Promise<boolean> {
   for (let i = 0; i < tries; i++) { if (await lock()) return true; await new Promise((r) => setTimeout(r, 750)); }
@@ -646,9 +931,20 @@ async function scan(req: Request) {
   const key = await secret("ledger_key");
   if (!key || req.headers.get("x-ledger-key") !== key) return json({ error: "forbidden" }, 403);
   const s = session(), now = Date.now();
-  if (!s.open && !s.pre && !s.early && !s.post) return json({ skipped: "market closed" });
+  if (!s.open && !s.pre && !s.early && !s.post && !s.overnight) return json({ skipped: "market closed" });
   const cfg = await loadCfg();
   if (!cfg.enabled) return json({ skipped: "disabled" });
+  // v17: the night (the overnight session and the 3:00-6:00 AM pre-market of 24 Hour Market stocks) runs every minute; with overnight off,
+  // 3:00-6:00 AM is the v14 silent early watch again and the overnight session is skipped.
+  if ((s.overnight || s.early) && nightCfgOf(cfg).overnight) {
+    if (!(await kvGet("rh_tokens"))?.access_token) return json({ skipped: "not connected" });
+    const bo = await kvGet("backoff_until");
+    if (typeof bo === "number" && now < bo) return json({ skipped: "backing off" });
+    if (!(await lockWait())) return json({ skipped: "previous run still going" });
+    try { return await runNight(s, cfg, now, scanDue(s, cfg, false)); } // scanDue: the early watch's 5-minute cadence (never true overnight)
+    finally { await unlock(); }
+  }
+  if (s.overnight) return json({ skipped: "overnight off" });
   // v14 (scanDue): early watch every 5 minutes; pre-market and after-hours every minute while he holds anything, pre-market alerts
   // every minute to 8:15, after-hours alerts every 2 minutes, otherwise every 5 minutes.
   // v14.1: every minute only while he holds a day trade (dayTradeHeld); swing holdings like NVDA are checked every 5 minutes.
@@ -717,7 +1013,13 @@ async function runScan(s: Session, cfg: Cfg, now: number) {
       await kvSet("account", acct);
     }
     let day: Day = await kvGet("day");
-    if (!day || day.date !== today) day = { date: today, armed: [], trades: {}, losses: 0, stopped: false, buys: 0, lastBuyAt: 0, prevLow: {} };
+    if (!day || day.date !== today) {
+      day = { date: today, armed: [], trades: {}, losses: 0, stopped: false, buys: 0, lastBuyAt: 0, prevLow: {} };
+      // v17: the trading day takes over the night's open trades, mover plans, stops and entries (null when nothing happened overnight:
+      // the day then starts exactly as before)
+      const carry = nightCfgOf(cfg).overnight ? nightCarry(await kvGet("night"), today, heldSet) : null;
+      if (carry) Object.assign(day, carry);
+    }
     const waiting = day.armed.filter((a) => a.state === "armed" && !heldSet.has(a.t)).map((a) => a.t);
     const syms = [...new Set([...held.map((p) => p.t), ...waiting, "SPY", "QQQ", ...(cfg.etfs ? [...Object.keys(ETFS), "SMH"] : [])])].slice(0, 30);
     // minute-by-minute alert runs skip the holdings scan unless he holds a day trade (v14.1: swing holdings are checked every 5 minutes)
@@ -870,7 +1172,7 @@ async function runScan(s: Session, cfg: Cfg, now: number) {
     }
 
     // 1) sell warnings on swing positions (NVDA and anything else carried overnight)
-    for (const p of held.filter(isSwing)) {
+    for (const p of held.filter((p) => isSwing(p) && day.trades[p.t]?.xh !== "night")) { // v17: a trade carried from the night is managed below
       const x = hmap[p.t];
       let pl: number | null = day.prevLow[p.t] ?? null;
       if (pl === null && x?.pl && x.lo && x.pl !== x.lo) pl = x.pl;
@@ -885,7 +1187,7 @@ async function runScan(s: Session, cfg: Cfg, now: number) {
     // v14: managed in pre-market and after-hours too (sell pings carry a limit price then; see dayTradeSignals).
     const xo = { phase: (phase === "pre" || phase === "post" ? phase : "open") as "pre" | "open" | "post", postEnd: s.postEnd };
     if (s.open || s.pre || s.post) {
-      for (const p of held.filter((p) => !isSwing(p))) {
+      for (const p of held.filter((p) => !isSwing(p) || day.trades[p.t]?.xh === "night")) { // v17: plus trades carried from the night
         const x = hmap[p.t];
         let tr = day.trades[p.t], isNew = false;
         if (!tr) {
@@ -1020,6 +1322,7 @@ async function dry(url: URL) {
     return json({ gate: cfg.halalGate, key: !!(await secret("halal_terminal_key")), usage: await kvGet("halal_usage"), caps: { day: cfg.halalMaxDay, month: cfg.halalMaxMonth },
       verdicts: [...hv.values()].map((v) => ({ ...v, badge: halalBadge(v) })), rows, notes: halNotes });
   }
+  if (url.searchParams.get("night")) return json(await dryNight(m, cfg, url, notes)); // v17
   if (url.searchParams.get("xh")) return json(await dryXh(m, cfg, url, notes));
   if (url.searchParams.get("burst")) return json(await dryBurst(m, cfg, url, notes));
   if (url.searchParams.get("pm")) {
@@ -1181,12 +1484,21 @@ async function grade(url: URL) {
       where date = ${d}::date and kind in ('breakout', 'pullback', 'burst') and entry is not null and stop is not null order by ts`;
   if (!sigs.length) return json({ date: d, n: 0, rows: [] });
   const m = await mcp(), closeMins = EARLY.includes(d) ? 720 : 900, bars: Record<string, Bar[]> = {};
-  const syms = [...new Set(sigs.map((x: any) => String(x.t)))];
+  // v17: overnight rows (session 'overnight' or 'early24', dated by the night's trading day) are graded on 24-hour bars from 40 minutes
+  // before the signal to the next 8:15 AM CT (nightEndAt), with the night's fill window (overnightFillMins) and the burst exits.
+  const isNight = (x: any) => x.session === "overnight" || x.session === "early24", nightRows = sigs.filter(isNight), nbars: Record<string, Bar[]> = {};
+  if (nightRows.length) {
+    const ts = nightRows.map((x: any) => new Date(x.ts).getTime()), from = Math.min(...ts) - 40 * 60000, to = Math.min(Date.now(), Math.max(...ts.map((t: number) => nightEndAt(t))));
+    const ns = [...new Set(nightRows.map((x: any) => String(x.t)))];
+    for (let i = 0; i < ns.length; i += 4) Object.assign(nbars, barsFrom(await m.call("get_equity_historicals", { symbols: ns.slice(i, i + 4), start_time: new Date(from).toISOString(), end_time: new Date(to).toISOString(), interval: "minute", bounds: "24_5" })));
+  }
+  const syms = [...new Set(sigs.filter((x: any) => !isNight(x)).map((x: any) => String(x.t)))];
   for (let i = 0; i < syms.length; i += 4) Object.assign(bars, barsFrom(await m.call("get_equity_historicals", { symbols: syms.slice(i, i + 4), start_time: `${d}T08:00:00Z`, end_time: new Date(Date.parse(d + "T00:00:00Z") + 86400000).toISOString().slice(0, 10) + "T01:00:00Z", interval: "minute", bounds: "extended" })));
   const rows: (PingGrade & { id: number; t: string; kind: string; at: string; runner: boolean; paper: boolean })[] = [];
   for (const x of sigs) {
     const text = String(x.text || ""), runner = /RUNNER/.test(text.split(".")[0]), at = new Date(x.ts).getTime();
-    const g = x.kind === "burst" ? gradeBurst(bars[x.t] || [], { entry: Number(x.entry), stop: Number(x.stop), at, sess: (x.session || null) as BurstSess | null }, closeMins, bc) : gradePing(bars[x.t] || [], { kind: x.kind, entry: Number(x.entry), stop: Number(x.stop), target: x.target === null ? null : Number(x.target), at, runner }, closeMins, xo);
+    const g = isNight(x) ? gradeBurst(nbars[x.t] || [], { entry: Number(x.entry), stop: Number(x.stop), at, sess: "night", endAt: nightEndAt(at) }, closeMins, nightBurstCfg(nightCfgOf(cfg), bc))
+      : x.kind === "burst" ? gradeBurst(bars[x.t] || [], { entry: Number(x.entry), stop: Number(x.stop), at, sess: (x.session || null) as BurstSess | null }, closeMins, bc) : gradePing(bars[x.t] || [], { kind: x.kind, entry: Number(x.entry), stop: Number(x.stop), target: x.target === null ? null : Number(x.target), at, runner }, closeMins, xo);
     rows.push({ id: Number(x.id), t: x.t, kind: x.kind, at: ctNow(new Date(at)).hm, runner, paper: /^Paper /.test(text), ...g });
     if (write && g.outcome !== "no_data") {
       if (bursts) await sql`update ledger.bursts set outcome = ${g.outcome}, r = ${g.r}, graded_at = now() where id = ${x.id}`;
@@ -1202,12 +1514,20 @@ async function status(url: URL) {
   const key = await secret("ledger_setup_key");
   if (!key || url.searchParams.get("k") !== key) return json({ error: "not found" }, 404);
   let refreshNote: string | null = null;
-  if (url.searchParams.get("refresh")) { try { await accessToken(true); refreshNote = "refreshed"; } catch (e) { refreshNote = "refresh failed: " + String(e).slice(0, 200); } }
-  const t = await kvGet("rh_tokens"), c = await kvGet("rh_client"), day = await kvGet("day"), acct = await kvGet("account");
+  // v17: the twice-weekly refresh (Sun and Wed 9:30 PM CT) now falls in the overnight session, so it waits for the scan lock: a scan never
+  // runs on a token that is being replaced, and two refreshes never race
+  if (url.searchParams.get("refresh")) {
+    const got = await lockWait(30);
+    try { await accessToken(true); refreshNote = "refreshed" + (got ? "" : " (without the scan lock)"); } catch (e) { refreshNote = "refresh failed: " + String(e).slice(0, 200); }
+    finally { if (got) await unlock(); }
+  }
+  const t = await kvGet("rh_tokens"), c = await kvGet("rh_client"), day = await kvGet("day"), acct = await kvGet("account"), nt: Night | null = await kvGet("night");
   const runs = await sql`select ts, ok, note, counts from ledger.runs order by ts desc limit 8`;
   const sigs = await sql`select ts, t, kind, pushed, push_status from ledger.signals order by ts desc limit 8`;
   return json({ registered: !!c?.client_id, connected: !!t?.access_token, tokenExpires: t?.expires_at ? new Date(t.expires_at).toISOString() : null, refreshed: t?.refreshed ?? null, refreshNote, session: session(), account: acct ? { value: acct.value, bp: acct.bp } : null, config: await loadCfg(),
-    day: day ? { date: day.date, setupPings: day.buys, entries: day.entries ?? 0, losses: day.losses, stopped: day.stopped, armed: day.armed?.length, trades: Object.keys(day.trades || {}), pmAlerts: day.pmAlerts ?? 0, burstPings: day.burstN ?? 0, lastBurstScan: day.lastBurstScan ? new Date(day.lastBurstScan).toISOString() : null } : null, runs, signals: sigs });
+    day: day ? { date: day.date, setupPings: day.buys, entries: day.entries ?? 0, losses: day.losses, stopped: day.stopped, armed: day.armed?.length, trades: Object.keys(day.trades || {}), pmAlerts: day.pmAlerts ?? 0, burstPings: day.burstN ?? 0, lastBurstScan: day.lastBurstScan ? new Date(day.lastBurstScan).toISOString() : null } : null,
+    night: nt ? { date: nt.date, trades: Object.keys(nt.trades || {}), seeded: nt.seeded ?? [], pings: nt.n ?? 0, losses: nt.losses ?? 0, entries: nt.entries ?? 0, stopped: !!nt.stopped, armed: nt.armed?.length ?? 0,
+      started: nt.started ? new Date(nt.started).toISOString() : null } : null, runs, signals: sigs });
 }
 
 Deno.serve(async (req) => {
