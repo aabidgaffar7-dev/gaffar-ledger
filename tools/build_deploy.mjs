@@ -2,7 +2,9 @@
 // into deploy/<ver>/index.js and logic.js. The edge function itself is a 2-file stub (index.ts imports ./pg.ts, then the pinned
 // raw.githubusercontent.com URL of deploy/<ver>/index.js at a commit SHA), so a deploy no longer means retyping ~120K characters.
 // postgres is imported in the local stub (pg.ts) and handed over on globalThis, because the remote module can't rely on npm: specifiers.
-// Usage: node tools/build_deploy.mjs v16   (esbuild from /tmp/esb/node_modules or /opt/npm-tools/node_modules)
+// Usage: node tools/build_deploy.mjs v16 [--direct]   (esbuild from /tmp/esb/node_modules, /opt/npm-tools/node_modules or a local install)
+// --direct (Dec 8): also writes deploy/<ver>/direct/index.ts and logic.ts, the plain whitespace-minified build with the npm:postgres
+// import and ./logic.ts import intact, for a direct 2-file deploy_edge_function when a run can't push to GitHub (scheduled runs get 403).
 import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
@@ -24,4 +26,9 @@ const logic = tf(readFileSync("scanner/logic.ts", "utf8"));
 if (/^import /m.test(logic)) throw new Error("logic.ts must stay import-free");
 writeFileSync(`${out}/index.js`, idx);
 writeFileSync(`${out}/logic.js`, logic);
-console.log(JSON.stringify({ out, index: idx.length, logic: logic.length }));
+if (process.argv.includes("--direct")) {
+  mkdirSync(`${out}/direct`, { recursive: true });
+  writeFileSync(`${out}/direct/index.ts`, tf(readFileSync("scanner/index.ts", "utf8")));
+  writeFileSync(`${out}/direct/logic.ts`, logic);
+}
+console.log(JSON.stringify({ out, index: idx.length, logic: logic.length, direct: process.argv.includes("--direct") }));
